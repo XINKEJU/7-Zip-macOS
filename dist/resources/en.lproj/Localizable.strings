@@ -94,3 +94,27 @@
 "zip 加清理 Mac 垃圾文件，兼容性优先" = "ZIP with Mac metadata removed; compatibility first";
 "7z 最高压缩、固实归档、保留全部元信息" = "7z at maximum compression, solid, keeps all metadata";
 "手动调整的参数组合" = "A hand-tuned combination of settings";
+
+/* 设置窗口 */
+"设置" = "Settings";
+"设置…" = "Settings…";
+"悬浮预览" = "Hover Preview";
+"悬停条目时显示预览" = "Show a preview when hovering over an item";
+"Mini 浮层底部按钮" = "Mini Overlay Footer Buttons";
+"左" = "Left";
+"中" = "Middle";
+"右" = "Right";
+"关闭" = "Close";
+"图钉" = "Pin";
+"放大" = "Expand";
+"隐藏" = "Hidden";
+"恢复默认" = "Restore Defaults";
+"文件盒…" = "File Box…";
+"密码本" = "Password Vault";
+"密码本…" = "Password Vault…";
+"归档" = "Archive";
+"拷贝密码" = "Copy Password";
+"忘记" = "Forget";
+"还没有记住任何密码。\n打开加密归档并勾选「记住密码」后会出现在这里。" = "No saved passwords yet.\nOpen an encrypted archive and check Remember to add it here.";
+"双击条目拷贝密码（需 Touch ID）；选中后按删除键可忘记" = "Double-click to copy a password (Touch ID); press Delete to forget";
+"文件盒：拖文件进面板暂存，回头一次性打包" = "File Box: drop files into the panel to stash them, then pack them all at once";

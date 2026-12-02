@@ -163,6 +163,13 @@ NSImage *Z7Symbol(NSString *name, CGFloat pointSize, NSFontWeight weight);
             kind:(NSString *)kind
             rows:(NSArray<NSArray<NSString *> *> *)rows;
 
+/// 选中条目是图片时给真预览图（占满图标卡）；传 nil 恢复图标模式。
+/// 解码与读取由调用方异步做，面板只管呈现。
+- (void)setPreviewImage:(nullable NSImage *)image;
+
+/// 当前预览图（nil = 图标模式）。测试与自查用。
+@property (nonatomic, readonly, nullable) NSImage *previewImage;
+
 - (void)clear;
 @end
 

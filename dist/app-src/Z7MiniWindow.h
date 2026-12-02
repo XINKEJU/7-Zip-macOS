@@ -17,6 +17,21 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+#pragma mark - 底部按钮布局（设置窗口可调）
+
+/// 底部按钮排列变化时广播。Mini 浮层收到后立即重排，无需重开。
+FOUNDATION_EXPORT NSString * const Z7MiniFooterDidChangeNotification;
+
+/// 当前底部按钮布局：恰好三个元素，取值 @"close" / @"pin" / @"expand" / @"none"
+/// （none = 槽位隐藏）。从 defaults 读取并归一化，永不返回非法组合。
+FOUNDATION_EXPORT NSArray<NSString *> *Z7MiniFooterLayout(void);
+
+/// 持久化布局（先归一化再写盘）并广播变化。设置窗口与恢复默认都走这里。
+FOUNDATION_EXPORT void Z7MiniFooterSetLayout(NSArray<NSString *> *ids);
+
+/// 任意输入归一成合法三槽布局（供测试断言同一套规则）。
+FOUNDATION_EXPORT NSArray<NSString *> *Z7MiniFooterNormalizeLayout(NSArray<NSString *> *ids);
+
 @interface Z7MiniController : NSWindowController
 
 /// 归档路径（只读——打开失败时保持原值以便重试）。

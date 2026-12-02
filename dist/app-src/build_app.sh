@@ -59,13 +59,13 @@ clang -fobjc-arc -fmodules -Wall -O2 \
       -arch arm64 -mmacosx-version-min=11.0 \
       -I"$ENG_DIR" -I"$LIB" \
       -framework AppKit -framework Foundation -framework QuickLookUI -framework CoreFoundation \
-      -framework UserNotifications \
+      -framework UserNotifications -framework AVKit -framework AVFoundation -framework LocalAuthentication \
       -o "$BUILD/app-arm64" "$HERE/main.m" "$HERE/Z7StatusItem.m" "$HERE/Z7ListContextMenu.m" \
                             "$HERE/Z7CompressionPrefs.m" "$HERE/Z7OutlineView.m" \
                             "$HERE/Z7FileKind.m" "$HERE/Z7Geometry.m" \
                             "$HERE/Z7HoverPreview.m" "$HERE/Z7Flow.m" \
                             "$HERE/Z7PurposePresets.m" \
-                            "$HERE/Z7Theme.m" "$HERE/Z7MiniWindow.m" "$HERE/Z7IconItem.m" \
+                            "$HERE/Z7Theme.m" "$HERE/Z7MiniWindow.m" "$HERE/Z7IconItem.m" "$HERE/Z7SettingsWindow.m" "$HERE/Z7FileBox.m" "$HERE/Z7PasswordVault.m" \
       "$HERE/Z7WelcomeWindow.m" \
                             "$HERE/Z7Keychain.m" "$HERE/Z7Install.m" "$HERE/Z7Temp.m" \
       "$LIB/lib7zbridgeobjc.a" "$LIB/lib7zbridge.a" \

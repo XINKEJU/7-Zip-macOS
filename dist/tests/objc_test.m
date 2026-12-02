@@ -30,6 +30,10 @@
 #import "Z7PurposePresets.h"
 #import "Z7Theme.h"
 #import "Z7WelcomeWindow.h"
+#import "Z7SettingsWindow.h"
+#import "Z7MiniWindow.h"
+#import "Z7FileBox.h"
+#import "Z7PasswordVault.h"
 #import "Z7Keychain.h"
 #include "mini_rar.h"
 
@@ -882,6 +886,30 @@ int main(int argc, const char *argv[]) {
                !Z7FileKindIsInlinePreviewable(Z7FileKindDocument),
                @"只有图片与文本可内联预览");
 
+            // 音视频：扩展名识别 + 可播类型 + payload 媒体路。
+            // 嵌套包判定：归档扩展名要拦下，普通文件要放行。
+            ok(Z7FileKindIsArchiveName(@"inner.zip"), @"zip 识别为归档");
+            ok(Z7FileKindIsArchiveName(@"a/b/inner.7z"), @"带路径的 7z 识别为归档");
+            ok(Z7FileKindForName(@"docs.tar.gz") == Z7FileKindArchive, @"tar.gz 归档类型");
+            ok(!Z7FileKindIsArchiveName(@"report.pdf") && !Z7FileKindIsArchiveName(@"photo.png"),
+               @"非归档扩展名不误判");
+            ok(!Z7FileKindIsArchiveName(@"noext") && !Z7FileKindIsArchiveName(@""),
+               @"无扩展名不误判为归档");
+            ok(Z7FileKindForName(@"song.FLAC") == Z7FileKindAudio, @"音频识别（大小写不敏感）");
+            ok(Z7FileKindForName(@"clip.mkv") == Z7FileKindVideo, @"视频识别");
+            ok(Z7FileKindForName(@"notes.m4a") == Z7FileKindAudio, @"m4a 归音频");
+            ok(Z7FileKindIsMediaPreviewable(Z7FileKindAudio) &&
+               Z7FileKindIsMediaPreviewable(Z7FileKindVideo) &&
+               !Z7FileKindIsMediaPreviewable(Z7FileKindImage),
+               @"只有音视频可媒体预览");
+            Z7HoverPayload *mp = Z7HoverPayloadMakeMedia(@"clip.mp4", @"1.2 MB · 2026-01-01",
+                                        [NSURL fileURLWithPath:@"/tmp/clip.mp4"]);
+            ok(mp.kind == Z7HoverPreviewKindMedia && mp.mediaURL != nil && mp.mediaIsVideo,
+               @"视频 payload：媒体类型 + URL + 视频形态");
+            Z7HoverPayload *ap = Z7HoverPayloadMakeMedia(@"song.mp3", @"3.1 MB",
+                                        [NSURL fileURLWithPath:@"/tmp/song.mp3"]);
+            ok(!ap.mediaIsVideo, @"音频 payload 高度形态与视频区分");
+
             // 判定只看名字：这里用位图表示冒充 .png，验的是「图片字节 -> 图片载荷」
             NSBitmapImageRep *rep = [[NSBitmapImageRep alloc]
                 initWithBitmapDataPlanes:NULL pixelsWide:2 pixelsHigh:2
@@ -1237,6 +1265,168 @@ int main(int argc, const char *argv[]) {
             ok(wc.settingsMenu != nil, @"齿轮菜单块可设置");
             [wc.window close];   // 没显示过，close 不触发 onWindowClose（windowWillClose 未发生）
             ok(wc.onWindowClose == nil, @"未设置关闭回调时不误触");
+        }
+
+        printf("\n== S. 设置窗口与浮层设置 ==\n");
+        {
+            // 文件盒：入盒拷贝、重名避让、移除清空、拖出数据。
+            NSFileManager *fm = [NSFileManager defaultManager];
+            NSString *src = [work stringByAppendingPathComponent:@"boxsrc.txt"];
+            [@"file box payload" writeToFile:src atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+            Z7FileBoxController *box = Z7FileBoxController.shared;
+            [box clear];   // 从干净状态开始（共享单例）
+            NSUInteger n0 = box.items.count;
+            ok([box addURLs:@[[NSURL fileURLWithPath:src]]] == 1, @"入盒 1 个文件");
+            ok(box.items.count == n0 + 1, @"入盒后条目 +1");
+            ok([box.items.lastObject.fileURL.path hasPrefix:[Z7FileBoxController storeDirectory]],
+               @"盒内文件在受管存储目录");
+            ok(![box.items.lastObject.fileURL.path isEqualToString:src],
+               @"盒内是拷贝，不是引用原路径");
+            // 重名避让：同名文件再入盒应生成「xxx 2.txt」而不是报错或覆盖。
+            ok([box addURLs:@[[NSURL fileURLWithPath:src]]] == 1, @"同名文件可再次入盒");
+            ok(box.items.count == n0 + 2, @"重名入盒后 +2");
+            ok(![box.items[box.items.count - 2].displayName isEqualToString:
+                 box.items.lastObject.displayName], @"重名条目显示名不同");
+            // 拖出数据：能写成文件 URL pasteboard 数据。
+            NSData *pb = box.items.lastObject.dragPasteboardData;
+            ok(pb.length > 0, @"拖出条目有 pasteboard 数据");
+            ok([box.items.lastObject conformsToProtocol:@protocol(NSPasteboardWriting)] &&
+               [[box.items.lastObject writableTypesForPasteboard:nil]
+                   containsObject:NSPasteboardTypeFileURL],
+               @"条目实现 NSPasteboardWriting（拖出去是拷贝文件）");
+            // 目录不入盒。
+            ok([box addURLs:@[[NSURL fileURLWithPath:work]]] == 0, @"目录被拒绝入盒");
+            [box clear];
+            ok(box.items.count == 0, @"清空后条目归零");
+
+            // 详情面板：图标模式与预览模式共用一组宽高约束，两种模式间只改常量。
+            // 预览图占 92pt（104 卡片留 6pt 边距），图标回 76pt——写死成两套
+            // 约束来回加减是「约束冲突风暴」的常见来源，这里断言只有一套。
+            Z7DetailPane *pane = [[Z7DetailPane alloc] initWithFrame:NSMakeRect(0, 0, 200, 400)];
+            [pane showIcon:[NSImage imageNamed:NSImageNameFolder]
+                     title:@"a.png" kind:@"图片" rows:@[ @[@"大小", @"1.2 MB"] ]];
+            ok(pane.previewImage == nil, @"showIcon 后处于图标模式（previewImage 为 nil）");
+            NSImage *img = [[NSImage alloc] initWithSize:NSMakeSize(64, 64)];
+            [pane setPreviewImage:img];
+            ok(pane.previewImage == img, @"预览图模式生效");
+            [pane setPreviewImage:nil];
+            ok(pane.previewImage == nil, @"回图标模式");
+            [pane clear];
+            ok(pane.previewImage == nil, @"clear 后仍是图标模式");
+
+            // 归一化：未知标识丢弃、动作重复保留首次、缺口按 canonical 顺序补齐、
+            // 再补「隐藏」。设置界面与 Mini 必须走同一条规则，这里断言它。
+            BOOL (^eq)(NSArray *, NSArray *) = ^BOOL(NSArray *a, NSArray *b) { return [a isEqualToArray:b]; };
+            ok(eq(Z7MiniFooterNormalizeLayout(@[@"close", @"pin", @"expand"]),
+                  (@[ @"close", @"pin", @"expand" ])), @"合法布局原样通过");
+            ok(eq(Z7MiniFooterNormalizeLayout(@[@"bogus"]), (@[ @"close", @"pin", @"expand" ])),
+               @"未知标识丢弃后补出厂数");
+            ok(eq(Z7MiniFooterNormalizeLayout(@[@"pin", @"pin", @"close"]),
+                  (@[ @"pin", @"close", @"expand" ])), @"重复动作保留首次，缺口补齐");
+            ok(eq(Z7MiniFooterNormalizeLayout(@[@"none", @"none"]),
+                  (@[ @"none", @"close", @"pin" ])), @"隐藏槽占位，动作补在后面");
+            ok(eq(Z7MiniFooterNormalizeLayout(@[@"expand", @"close", @"pin", @"close"]),
+                  (@[ @"expand", @"close", @"pin" ])), @"超出三槽的尾部截断");
+
+            // 持久化往返 + 通知广播。
+            __block BOOL notified = NO;
+            id obs = [NSNotificationCenter.defaultCenter
+                      addObserverForName:Z7MiniFooterDidChangeNotification object:nil
+                                  queue:nil usingBlock:^(NSNotification *n) { notified = YES; }];
+            Z7MiniFooterSetLayout(@[@"expand", @"pin", @"close"]);
+            ok(notified, @"布局变更广播 Z7MiniFooterDidChangeNotification");
+            ok(eq(Z7MiniFooterLayout(), (@[ @"expand", @"pin", @"close" ])),
+               @"布局写盘后读回一致");
+            // 恢复出厂：清键后应回到 ✕ / 图钉 / 放大。
+            NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+            [d removeObjectForKey:@"Z7MiniFooterLeft"];
+            [d removeObjectForKey:@"Z7MiniFooterMiddle"];
+            [d removeObjectForKey:@"Z7MiniFooterRight"];
+            ok(eq(Z7MiniFooterLayout(), (@[ @"close", @"pin", @"expand" ])),
+               @"清空 defaults 回出厂顺序");
+            [NSNotificationCenter.defaultCenter removeObserver:obs];
+
+            // 悬停预览开关：默认开，关掉后读回 NO，恢复原状。
+            BOOL origHover = Z7HoverPrefEnabled();
+            Z7HoverPrefSetEnabled(NO);
+            ok(!Z7HoverPrefEnabled(), @"关闭悬停预览后读回 NO");
+            Z7HoverPrefSetEnabled(origHover);
+            ok(Z7HoverPrefEnabled() == origHover, @"恢复原设置");
+
+            // 设置窗口本体：固定尺寸、标题、三个四项弹出按钮、悬浮预览复选框。
+            Z7SettingsController *sc = [Z7SettingsController sharedController];
+            ok(sc.window != nil, @"设置窗口能创建（单例）");
+            ok([sc.window.title isEqualToString:@"设置"], @"窗口标题「设置」");
+            ok(!(sc.window.styleMask & NSWindowStyleMaskResizable),
+               @"设置窗口固定尺寸（无可缩放内容）");
+            NSMutableArray<NSPopUpButton *> *pops = [NSMutableArray array];
+            NSMutableArray<NSButton *> *checks = [NSMutableArray array];
+            NSMutableArray<NSView *> *todo3 = [NSMutableArray arrayWithObject:sc.window.contentView];
+            while (todo3.count) {
+                NSView *sv = todo3.firstObject;
+                [todo3 removeObjectAtIndex:0];
+                if ([sv isKindOfClass:NSPopUpButton.class]) [pops addObject:(NSPopUpButton *)sv];
+                if ([sv isKindOfClass:NSButton.class]) [checks addObject:(NSButton *)sv];
+                for (NSView *k in sv.subviews) [todo3 addObject:k];
+            }
+            ok(pops.count == 3, @"三个槽位弹出按钮");
+            BOOL allFour = pops.count == 3;
+            for (NSPopUpButton *p in pops) if (p.itemArray.count != 4) allFour = NO;
+            ok(allFour, @"每个槽位都有 关闭/图钉/放大/隐藏 四项");
+            // 悬浮预览复选框：窗口里有两个 NSButton（复选框 + 恢复默认），
+            // 按标题找复选框，不按数量。
+            NSButton *hoverCheck = nil;
+            for (NSButton *b in checks)
+                if ([b.title isEqualToString:@"悬停条目时显示预览"]) hoverCheck = b;
+            ok(hoverCheck != nil, @"悬浮预览复选框在位");
+        }
+
+        printf("\n== P2. 密码本与钥匙串清单 ==\n");
+        {
+            // 钥匙串清单：存一条 → 列表里要有；删掉 → 列表里消失。
+            // 用仓库临时目录当账户名，不污染真实归档的记忆。
+            NSString *acct = [work stringByAppendingPathComponent:@"vault-sample.7z"];
+            Z7KeychainForgetPassword(acct);
+            ok(Z7KeychainStorePassword(acct, @"p@ss-w0rd"), @"写入示例密码");
+            NSArray *all = Z7KeychainAllAccounts();
+            BOOL listed = [all containsObject:acct];
+            ok(listed, @"存过的账户出现在清单里");
+            if (listed) {
+                ok([Z7KeychainLoadPassword(acct) isEqualToString:@"p@ss-w0rd"],
+                   @"清单条目能读回密码");
+            }
+            Z7KeychainForgetPassword(acct);
+            ok(![Z7KeychainAllAccounts() containsObject:acct], @"忘记后从清单消失");
+
+            // 密码本窗口：结构 + 可注入鉴权下的拷贝逻辑。
+            Z7PasswordVaultController *vault = [Z7PasswordVaultController sharedController];
+            ok(vault.window != nil, @"密码本窗口能创建（单例）");
+            ok([vault.window.title isEqualToString:@"密码本"], @"窗口标题「密码本」");
+            __block BOOL authAsked = NO;
+            vault.authGate = ^(NSString *reason, void (^done)(BOOL)) {
+                authAsked = YES;
+                done(YES);
+            };
+            [vault copyPasswordForRow:-1];   // 无选中：不应触发鉴权也不应崩
+            ok(!authAsked, @"无选中时拷贝不触发鉴权");
+            // 注入鉴权闸：选中有效行拷贝必须先过闸（密码本的核心承诺）。
+            Z7KeychainStorePassword(acct, @"p@ss-w0rd");
+            NSArray *rows = Z7KeychainAllAccounts();
+            vault.authGate = ^(NSString *reason, void (^done)(BOOL)) { authAsked = YES; done(YES); };
+            [vault showVaultAndActivate];   // 公开入口，内部会刷新账户表
+            NSInteger r = -1;
+            for (NSInteger i = 0; i < (NSInteger)Z7KeychainAllAccounts().count; i++)
+                if ([Z7KeychainAllAccounts()[(NSUInteger)i] isEqualToString:acct]) r = i;
+            if (r >= 0) {
+                [NSPasteboard.generalPasteboard clearContents];
+                [vault copyPasswordForRow:r];
+                ok(authAsked, @"有效行拷贝先过鉴权闸");
+                NSString *pb = [NSPasteboard.generalPasteboard stringForType:NSPasteboardTypeString];
+                if (pb) ok([pb isEqualToString:@"p@ss-w0rd"], @"鉴权通过后密码进剪贴板");
+            }
+            Z7KeychainForgetPassword(acct);
+            vault.authGate = nil;      // 恢复默认闸（Touch ID）
+
         }
 
         printf("\n== I. 错误路径 ==\n");

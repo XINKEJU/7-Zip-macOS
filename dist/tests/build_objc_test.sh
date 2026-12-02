@@ -50,11 +50,14 @@ build_arch() {
                     "$DIST/app-src/Z7MiniWindow.m" \
                     "$DIST/app-src/Z7IconItem.m" \
                     "$DIST/app-src/Z7WelcomeWindow.m" \
+                    "$DIST/app-src/Z7SettingsWindow.m" \
+                    "$DIST/app-src/Z7FileBox.m" \
+                    "$DIST/app-src/Z7PasswordVault.m" \
           "$LIB/lib7zbridgeobjc.a" "$LIB/lib7zbridge.a" \
           $EXT_CODEC_LIBS \
           -L"$LIB" -l7z -lc++ \
           -Wl,-rpath,"$LIB" \
-          -framework Foundation -framework CoreFoundation -framework AppKit
+          -framework Foundation -framework CoreFoundation -framework AppKit -framework AVKit -framework AVFoundation -framework LocalAuthentication
     printf "   %-8s %s bytes\n" "$arch" "$(stat -f%z "$out")"
 }
 

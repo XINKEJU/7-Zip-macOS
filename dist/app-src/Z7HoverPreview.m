@@ -1,5 +1,22 @@
 #import "Z7HoverPreview.h"
 #import "Z7Geometry.h"
+#import <AVKit/AVKit.h>
+
+#pragma mark - 用户开关
+
+NSString * const Z7HoverPrefKey = @"Z7HoverPreviewEnabled";
+
+BOOL Z7HoverPrefEnabled(void)
+{
+    // objectForKey 缺省返回 nil → 出厂开启。显式关掉过才返回 NO。
+    return [NSUserDefaults.standardUserDefaults boolForKey:Z7HoverPrefKey]
+        || [NSUserDefaults.standardUserDefaults objectForKey:Z7HoverPrefKey] == nil;
+}
+
+void Z7HoverPrefSetEnabled(BOOL on)
+{
+    [NSUserDefaults.standardUserDefaults setBool:on forKey:Z7HoverPrefKey];
+}
 
 #pragma mark - payload
 
@@ -9,6 +26,8 @@
 @property (nonatomic, copy) NSString *detail;
 @property (nonatomic, copy, nullable) NSString *text;
 @property (nonatomic, strong, nullable) NSImage *image;
+@property (nonatomic, strong, nullable) NSURL *mediaURL;
+@property (nonatomic, assign) BOOL mediaIsVideo;
 @end
 
 @implementation Z7HoverPayload
@@ -56,6 +75,18 @@ static NSString *Z7HoverTruncate(NSString *s, NSUInteger limit)
     // 可能把 emoji 或组合字符拦腰截断，渲染出来是个红点。
     NSRange r = [s rangeOfComposedCharacterSequencesForRange:NSMakeRange(0, limit)];
     return [[s substringWithRange:r] stringByAppendingString:@"…"];
+}
+
+Z7HoverPayload *Z7HoverPayloadMakeMedia(NSString *title, NSString *detail, NSURL *mediaURL)
+{
+    Z7HoverPayload *p = [[Z7HoverPayload alloc] init];
+    p.title = title ?: @"";
+    p.detail = detail ?: @"";
+    p.kind = Z7HoverPreviewKindMedia;
+    p.mediaURL = mediaURL;
+    // 视频还是音频按扩展名猜：AVURLAsset 的轨道数要异步 load，浮窗这里等不起。
+    p.mediaIsVideo = Z7FileKindForName(title) == Z7FileKindVideo;
+    return p;
 }
 
 Z7HoverPayload *Z7HoverPayloadMake(NSString *title, NSString *detail,
@@ -219,6 +250,30 @@ Z7HoverPayload *Z7HoverPayloadMake(NSString *title, NSString *detail,
     NSString *name = _pendingName ?: @"";
     NSString *detail = _pendingDetail ?: @"";
 
+    // 音视频走「解到临时文件」的一路：AVPlayer 吃 URL，不吃内存字节。
+    // mediaFileProvider 没配时降级为信息卡（走下面的常规路径）。
+    const Z7FileKind fk = Z7FileKindForName(name);
+    if (Z7FileKindIsMediaPreviewable(fk) && _mediaFileProvider) {
+        const NSUInteger mgen = gen;
+        __weak Z7HoverPreviewController *weakSelf = self;
+        dispatch_async(_queue, ^{
+            Z7HoverPreviewController *me = weakSelf;
+            if (!me) return;
+            NSURL *url = me->_mediaFileProvider(t.index, name);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                Z7HoverPreviewController *inner = weakSelf;
+                if (!inner) return;
+                if (inner->_generation != mgen) return;
+                if (inner->_pendingRow != row) return;
+                if (!url) return;   // 解压失败：安静地不弹
+                Z7HoverPayload *p = Z7HoverPayloadMakeMedia(name, detail, url);
+                [inner->_presenter z7_showHoverPreview:p atPoint:inner->_anchor];
+                inner->_visibleRow = row;
+            });
+        });
+        return;
+    }
+
     // 文本不需要 8 MB：超过 256 KB 的日志/数据文件读进来只为显示 1500 字，
     // 纯属浪费内存带宽。超过这个量的直接给信息卡。
     NSUInteger cap = self.maxBytes;
@@ -308,6 +363,8 @@ static NSRect Z7VisibleFrameAtPoint(NSPoint p)
     NSTextField *_textLabel;
     NSTextField *_titleLabel;
     NSTextField *_detailLabel;
+    AVPlayerView *_playerView;   // 音视频预览；收起时必须整体拆除（见下）
+    AVPlayer *_player;
 }
 
 - (instancetype)init
@@ -358,7 +415,16 @@ static NSRect Z7VisibleFrameAtPoint(NSPoint p)
     _textLabel.lineBreakMode = NSLineBreakByTruncatingTail;
     _textLabel.hidden = YES;
 
-    for (NSView *v in @[_titleLabel, _detailLabel, _imageView, _textLabel]) {
+    _playerView = [[AVPlayerView alloc] initWithFrame:NSZeroRect];
+    _playerView.hidden = YES;
+    // 浮窗不吃鼠标事件（ignoresMouseEvents = YES），播放器里的控制条点不到，
+    // 干脆隐藏控制条——预览就是「悬停看一眼」，不是遥控器。
+    _playerView.showsFullScreenToggleButton = NO;
+    _playerView.wantsLayer = YES;
+    _playerView.layer.cornerRadius = 6.0;
+    _playerView.layer.masksToBounds = YES;
+
+    for (NSView *v in @[_titleLabel, _detailLabel, _imageView, _textLabel, _playerView]) {
         [_bg addSubview:v];
     }
     return self;
@@ -396,6 +462,7 @@ static NSRect Z7VisibleFrameAtPoint(NSPoint p)
     CGFloat mediaH = 0.0;
     if (payload.kind == Z7HoverPreviewKindImage)      mediaH = 200.0;
     else if (payload.kind == Z7HoverPreviewKindText)  mediaH = 150.0;
+    else if (payload.kind == Z7HoverPreviewKindMedia) mediaH = payload.mediaIsVideo ? 180.0 : 72.0;
 
     const CGFloat height = pad + titleH + (mediaH > 0 ? gap + mediaH : 0) + gap + detailH + pad;
 
@@ -407,6 +474,18 @@ static NSRect Z7VisibleFrameAtPoint(NSPoint p)
     _imageView.image = payload.image;
     _textLabel.stringValue = payload.text ?: @"";
 
+    // 换内容前先拆掉上一个播放器：AVPlayer 持有解码管线，不拆的话预览几段
+    // 视频内存就下不来；orderOut 不会自动停播，收起回调里也要拆一次。
+    [_player pause];
+    _playerView.player = nil;
+    _player = nil;
+    _playerView.hidden = (payload.kind != Z7HoverPreviewKindMedia);
+    if (payload.kind == Z7HoverPreviewKindMedia && payload.mediaURL) {
+        _player = [AVPlayer playerWithURL:payload.mediaURL];
+        _playerView.player = _player;
+        [_player play];
+    }
+
     _bg.frame = NSMakeRect(0, 0, width, height);
     _detailLabel.frame = NSMakeRect(pad, pad, width - pad * 2, detailH);
 
@@ -414,6 +493,7 @@ static NSRect Z7VisibleFrameAtPoint(NSPoint p)
         const NSRect media = NSMakeRect(pad, pad + detailH + gap, width - pad * 2, mediaH);
         _imageView.frame = media;
         _textLabel.frame = media;
+        _playerView.frame = media;
         _titleLabel.frame = NSMakeRect(pad, NSMaxY(media) + gap, width - pad * 2, titleH);
     } else {
         _titleLabel.frame = NSMakeRect(pad, pad + detailH + gap, width - pad * 2, titleH);
@@ -430,6 +510,12 @@ static NSRect Z7VisibleFrameAtPoint(NSPoint p)
 - (void)z7_hideHoverPreview
 {
     [self orderOut:nil];
+    // 浮窗收起即停播并释放解码管线。mediaURL 指向的临时文件不用这里删——
+    // Z7TempRegistry 在进程退出统一清；同一条目再次悬停会重新解一份。
+    [_player pause];
+    _playerView.player = nil;
+    _player = nil;
+    _playerView.hidden = YES;
 }
 
 @end

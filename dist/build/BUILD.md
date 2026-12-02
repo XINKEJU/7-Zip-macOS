@@ -1511,3 +1511,30 @@ sudo sh /usr/local/share/doc/7zip/uninstall.sh
 
 安全约束：文档目录中的文件逐个删除后仅在其为空时 `rmdir`，共享的补全目录只删
 本包拥有的那一项，因此用户自行放入的内容不会被误删。
+
+### 坑点 46：嵌套归档栈——压栈必须在 `openArchive` **成功之后**
+
+工作区双击包内归档时，最初实现是「先压外层状态、再 `openArchive:` 内层」。
+结果 ⬆ 弹不回外层：`openArchive:` 开头有一句「换归档 = 旧嵌套栈作废」
+（不然打开无关归档后按 ⬆ 会跳到旧归档），把刚压进去的栈清了。
+Mini 走的是 `reloadArchive`（没有这条清理），所以同一个功能在小窗里是好的、
+工作区里是坏的——两个入口行为不一致时优先怀疑这种「只有一边有的清理」。
+修法：压栈挪进 `openArchive` 的成功回调 `thenRun:`。实测方法见
+`.workbuddy/memory/2026-12-02.md`：临时钩子自动进出包，逐秒采样窗口标题
+（`CGWindowListCopyWindowInfo` 的 `kCGWindowName`，标题随归档切换）。
+
+### 坑点 47：DMG 直读不需要 hdiutil——上游 7-Zip 自带 HFS/DMG 处理器
+
+对齐说明里原写「读 DMG 要 `hdiutil attach` 后当目录浏览」，实测发现
+`7zz l /tmp/isotest.dmg` 直接列出 HFS+ 卷里的条目（连 `.HFS+ Private
+Directory Data` 这类内部目录都给）。应用的 `CFBundleDocumentTypes` 早已
+声明 `dmg`/`iso`，所以读取侧一行代码都不用改——之前那句「为什么暂不做」
+写错了，以实测为准。HFS 的 alternate stream（`X:com.apple.provenance`）
+会作为条目出现，属正常现象。
+
+### 坑点 48：`NSPasteboardWriting` 不实现协议就塞进 `pasteboardWriterForRow:`
+
+返回数组里塞一个只「碰巧有数据方法」的对象，编译器只给 warning，运行到
+拖拽才崩。协议三件套（`writableTypesForPasteboard:` /
+`writingOptionsForType:pasteboard:` / `pasteboardPropertyListForType:`）
+缺一不可；选项给 0（立即给数据），文件就在受管存储里，不需要 promise。

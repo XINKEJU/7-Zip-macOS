@@ -38,8 +38,11 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy, nullable) void (^onOpen)(void);
 @property (nonatomic, copy, nullable) void (^onCreate)(void);
 @property (nonatomic, copy, nullable) void (^onDropURLs)(NSArray<NSURL *> *urls);
-/// 返回齿轮要弹的菜单；返回 nil 则齿轮点了没反应（调用方保证不会 nil）。
+/// 返回齿轮要弹的菜单（fallback）；返回 nil 则齿轮点了没反应。
+/// 设置了 onGear 时优先走 onGear（正版行为：齿轮直接打开设置窗口）。
 @property (nonatomic, copy, nullable) NSMenu *(^settingsMenu)(void);
+/// 齿轮被点（优先于 settingsMenu）。
+@property (nonatomic, copy, nullable) void (^onGear)(NSView *anchorView);
 /// 窗口被用户关闭时回调（程序化 orderOut 不触发）。持有者据此决定
 /// 「首页 + 其他窗口都没了」时是否退出应用。
 @property (nonatomic, copy, nullable) void (^onWindowClose)(void);

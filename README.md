@@ -211,8 +211,8 @@
 
 > **发行标签与产品版本是两回事。** 产品版本始终跟上游走（`26.03`，也是
 > `.app` 的 `CFBundleShortVersionString` 与 `7zz i` 打印的值），产物文件名
-> 用的就是它；发行标签额外带本移植的修订号，当前为 **`v26.03.2`**。所以下载
-> 链接里是 `v26.03.2` 而文件名里是 `26.03`。重新发行时只递增标签，产物文件名
+> 用的就是它；发行标签额外带本移植的修订号，当前为 **`v26.03.3`**。所以下载
+> 链接里是 `v26.03.3` 而文件名里是 `26.03`。重新发行时只递增标签，产物文件名
 > 与公式里的 `version` 都不用动。
 
 > 当前产物为 **ad-hoc 签名**，安装包本身**未经 Apple 公证**。首次打开时若被
@@ -223,7 +223,7 @@
 ### 3.2 免安装命令行包
 
 ```bash
-curl -LO https://github.com/XINKEJU/7-Zip-macOS/releases/download/v26.03.2/7-Zip-26.03-macOS-arm64.tar.xz
+curl -LO https://github.com/XINKEJU/7-Zip-macOS/releases/download/v26.03.3/7-Zip-26.03-macOS-arm64.tar.xz
 sudo tar -xJf 7-Zip-26.03-macOS-arm64.tar.xz -C /usr/local
 ```
 

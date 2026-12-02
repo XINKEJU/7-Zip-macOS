@@ -968,6 +968,9 @@ static NSImage *Z7KeyCapImage(NSString *text, BOOL onTint)
     NSTextField *_kind;
     NSView *_rule;
     NSStackView *_rows;
+    NSLayoutConstraint *_iconW;   // 图标/预览图共用的宽高约束，两种模式间只改常量
+    NSLayoutConstraint *_iconH;
+    BOOL _previewMode;
 }
 
 - (instancetype)initWithFrame:(NSRect)frame
@@ -1032,8 +1035,8 @@ static NSImage *Z7KeyCapImage(NSString *text, BOOL onTint)
             [_iconBox.heightAnchor constraintEqualToConstant:104],
             [_icon.centerXAnchor constraintEqualToAnchor:_iconBox.centerXAnchor],
             [_icon.centerYAnchor constraintEqualToAnchor:_iconBox.centerYAnchor],
-            [_icon.widthAnchor constraintEqualToConstant:76],
-            [_icon.heightAnchor constraintEqualToConstant:76],
+            (_iconW = [_icon.widthAnchor constraintEqualToConstant:76]),
+            (_iconH = [_icon.heightAnchor constraintEqualToConstant:76]),
 
             [_title.topAnchor constraintEqualToAnchor:_iconBox.bottomAnchor constant:12],
             [_title.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:12],
@@ -1110,8 +1113,32 @@ static NSImage *Z7KeyCapImage(NSString *text, BOOL onTint)
     }
 }
 
+- (void)setPreviewImage:(NSImage *)image
+{
+    _previewMode = image != nil;
+    _icon.image = image;
+    // 预览模式：图占满图标卡（留 6pt 边距并给圆角）；图标模式回到 76pt 居中。
+    _iconW.constant = _previewMode ? 92.0 : 76.0;
+    _iconH.constant = _previewMode ? 92.0 : 76.0;
+    _iconBox.layer.cornerRadius = _previewMode ? 16.0 : 12.0;
+    if (_previewMode) {
+        _icon.wantsLayer = YES;
+        _icon.layer.cornerRadius = 8.0;
+        _icon.layer.masksToBounds = YES;
+    } else {
+        _icon.layer.cornerRadius = 0.0;
+        _icon.layer.masksToBounds = NO;
+    }
+}
+
+- (NSImage *)previewImage
+{
+    return _previewMode ? _icon.image : nil;
+}
+
 - (void)clear
 {
+    _previewMode = NO;
     _icon.image = nil;
     _title.stringValue = @"";
     _kind.stringValue = @"";

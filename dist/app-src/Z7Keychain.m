@@ -45,3 +45,21 @@ void Z7KeychainForgetPassword(NSString *archivePath)
     if (!archivePath.length) return;
     SecItemDelete((__bridge CFDictionaryRef)Z7KeychainQuery(archivePath));
 }
+
+NSArray<NSString *> *Z7KeychainAllAccounts(void)
+{
+    NSMutableDictionary *q = [@{(id)kSecClass: (id)kSecClassGenericPassword,
+                                (id)kSecAttrService: kZ7KeychainService,
+                                (id)kSecMatchLimit: (id)kSecMatchLimitAll,
+                                (id)kSecReturnAttributes: @YES} mutableCopy];
+    CFTypeRef out = NULL;
+    OSStatus st = SecItemCopyMatching((__bridge CFDictionaryRef)q, &out);
+    if (st != errSecSuccess || !out) return @[];
+    NSArray *items = (__bridge_transfer NSArray *)out;
+    NSMutableSet *acc = [NSMutableSet set];
+    for (NSDictionary *d in items) {
+        NSString *a = d[(id)kSecAttrAccount];
+        if (a.length) [acc addObject:a];
+    }
+    return [acc.allObjects sortedArrayUsingSelector:@selector(compare:)];
+}

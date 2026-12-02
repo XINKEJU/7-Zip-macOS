@@ -38,6 +38,8 @@
 
 #import "SevenZipEngineObjC.h"
 #import "Z7StatusItem.h"
+#import "Z7FileBox.h"
+#import "Z7PasswordVault.h"
 #import "Z7ListContextMenu.h"
 #import "Z7CompressionPrefs.h"
 #import "Z7OutlineView.h"
@@ -50,6 +52,7 @@
 #import "Z7Theme.h"
 #import "Z7MiniWindow.h"
 #import "Z7WelcomeWindow.h"
+#import "Z7SettingsWindow.h"
 #import "Z7Temp.h"
 #import "Z7IconItem.h"
 
@@ -1237,6 +1240,13 @@ typedef NS_ENUM(NSInteger, Z7WorkspaceView) {
 /// **原子属性是有意的**：读取发生在悬浮取数的后台队列上，写入在主线程，
 /// nonatomic 的强引用在这样的跨线程读写下来回 retain/release 会踩到悬垂指针。
 @property (atomic, strong) Z7Archive *hoverArchive;
+/// 详情面板预览图的防串图令牌：请求发起时的条目标识。选中项变化即失效。
+@property (atomic, copy) NSString *detailPreviewToken;
+/// 嵌套归档栈：进入包内归档前，外层（归档路径 + 浏览目录）压在这里，
+/// ⬆ 回到根时弹出恢复。元素是 @{@"archive": 路径, @"dir": 归档内目录}。
+@property (atomic, copy) NSArray<NSDictionary<NSString *, NSString *> *> *nestedStack;
+/// YES = 本次 openArchive 是从嵌套包退回来的，别清栈。
+@property (atomic, assign) BOOL restoringNested;
 
 // 工作区外观（ArcZip 式）：面包屑 + 三视图 + 右侧详情 + 底部动作条。
 // 三视图共享同一个「当前目录」状态，切换视图不改变用户所在位置。
@@ -3031,9 +3041,72 @@ static NSString *Z7ShortDate(NSDate *d)
 
 - (void)dirGoUp
 {
+    // 已经在根目录、但坐在一层嵌套包里：⬆ 退回外层归档，并恢复当时的目录。
+    if (!self.currentDirPath.length && self.nestedStack.count) {
+        NSDictionary<NSString *, NSString *> *s = self.nestedStack.lastObject;
+        NSMutableArray *st = [self.nestedStack mutableCopy];
+        [st removeLastObject];
+        self.nestedStack = st;
+        NSString *outer = s[@"archive"];
+        NSString *dir = s[@"dir"] ?: @"";
+        self.restoringNested = YES;   // 让 openArchive 别把这层栈清掉
+        [self openArchive:outer thenRun:^(BOOL ok) {
+            self.restoringNested = NO;
+            if (ok) [self setCurrentDirectory:dir pushHistory:NO];
+        }];
+        return;
+    }
     if (!self.currentDirPath.length) return;
     [self setCurrentDirectory:self.currentDirPath.stringByDeletingLastPathComponent
                   pushHistory:YES];
+}
+
+/// 双击包内归档：解到临时目录，挂为新文档进下一层；外层状态压栈供 ⬆ 回退。
+- (void)enterNestedArchive:(Z7Node *)n
+{
+    if (n.index == UINT32_MAX) return;
+    NSString *outerPath = self.archivePath;
+    NSString *outerDir = self.currentDirPath;
+    NSString *tmp = [[Z7TempRegistry shared] newDirectoryWithPrefix:@"nested" error:NULL];
+    if (!tmp) return;
+
+    Z7Task *t = [[Z7Task alloc] init];
+    t.kind = Z7TaskKindExtract;
+    t.title = [NSString stringWithFormat:@"正在进入 %@", n.name];
+    t.archivePath = self.archivePath;
+    t.indices = @[@(n.index)];
+    t.destDir = tmp;
+    Z7CompressionOptions *opts = [self currentOptions];
+    opts.password = [self archivePassword];
+    t.options = opts;
+
+    __weak MainViewController *weakSelf = self;
+    [self runTask:t after:^(BOOL ok, NSError *error) {
+        MainViewController *me = weakSelf;
+        if (!me) return;
+        // 与 doPreview 同一条寻径规则：引擎按条目完整路径落盘，先按 n.path 找，
+        // 再兜底按 basename（兼容剥掉前缀的归档）。
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSString *produced = [t.destDir stringByAppendingPathComponent:n.path];
+        if (![fm fileExistsAtPath:produced]) {
+            NSString *byName = [t.destDir stringByAppendingPathComponent:n.name];
+            if ([fm fileExistsAtPath:byName]) produced = byName;
+        }
+        if (!ok || ![fm fileExistsAtPath:produced]) {
+            [me showStatus:[NSString stringWithFormat:@"无法进入 %@：%@",
+                            n.name, error.localizedDescription ?: @"无法提取条目"]];
+            return;
+        }
+        // 压栈必须在 openArchive **成功之后**：openArchive 开头会把嵌套栈清掉
+        // （「换归档 = 旧栈作废」），先压再开等于白压——实测就是这个顺序问题
+        // 让工作区里 ⬆ 弹不回外层（Mini 走 reloadArchive 没这条清理，所以好的）。
+        [me openArchive:produced thenRun:^(BOOL ok2) {
+            if (!ok2) return;
+            NSMutableArray *st = [me.nestedStack mutableCopy] ?: [NSMutableArray array];
+            [st addObject:@{@"archive": outerPath ?: @"", @"dir": outerDir ?: @""}];
+            me.nestedStack = st;
+        }];
+    }];
 }
 
 /// 按归档内路径取该目录的子项。逐段下钻而不是全树扫描：目录层级通常只有几层。
@@ -3366,6 +3439,12 @@ static NSString *Z7ShortDate(NSDate *d)
         case Z7FileKindFont:  kind = @"字体"; break;
         case Z7FileKindApplication: kind = @"应用程序包"; break;
         case Z7FileKindDocument: kind = @"文档"; break;
+        case Z7FileKindArchive: {
+            NSString *ext = n.name.pathExtension.lowercaseString;
+            kind = ([ext isEqualToString:@"iso"] || [ext isEqualToString:@"dmg"])
+                ? @"磁盘镜像" : @"压缩包";
+            break;
+        }
         default: break;
     }
     [self.detailPane setHeaderText:@"项目详情"];
@@ -3373,6 +3452,45 @@ static NSString *Z7ShortDate(NSDate *d)
                         title:n.displayName
                          kind:kind
                          rows:rows];
+
+    // 选中图片条目：面板顶部给真预览图（ArcZip 同款）。读取与解码都在后台，
+    // 用 token 防止慢请求回来盖住新的选中项；拿不到就停留在图标模式。
+    if (!n.isDirectory && Z7FileKindForName(n.name) == Z7FileKindImage &&
+        n.index != UINT32_MAX) {
+        [self loadDetailPreviewForNode:n];
+    } else {
+        self.detailPreviewToken = nil;
+        [self.detailPane setPreviewImage:nil];
+    }
+}
+
+/// 选中图片条目时给详情面板解码一张预览图。限制 8 MB：详情面板只有
+/// 92pt 宽，解码一张 40 MB 的全尺寸图纯属浪费内存。
+- (void)loadDetailPreviewForNode:(Z7Node *)n
+{
+    Z7Archive *arc = self.hoverArchive;
+    if (!arc) return;
+    NSString *token = [NSString stringWithFormat:@"@%u@", n.index];
+    self.detailPreviewToken = token;
+    Z7DetailPane *pane = self.detailPane;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSData *data = nil;
+        BOOL tooLarge = NO;
+        if (!self.current) {
+            NSLock *lock = Z7EngineLock();
+            [lock lock];
+            NSError *err = nil;
+            data = [arc extractItemAtIndex:n.index maxBytes:(NSUInteger)8 * 1024 * 1024
+                                  tooLarge:&tooLarge callback:nil error:&err];
+            [lock unlock];
+        }
+        NSImage *img = (data && !tooLarge) ? [[NSImage alloc] initWithData:data] : nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            // 选中项已经变了：这张图作废，不能盖到新条目头上。
+            if (![self.detailPreviewToken isEqualToString:token]) return;
+            [pane setPreviewImage:img];
+        });
+    });
 }
 
 #pragma mark 工具栏
@@ -3433,11 +3551,34 @@ static NSString *Z7ShortDate(NSDate *d)
         [lock unlock];
         return data;
     }];
+    // 音视频：解到临时目录给 AVPlayer 播（Z7HoverPreview 内部按时序调度）。
+    self.hoverPreview.mediaFileProvider = ^NSURL *(uint32_t index, NSString *fileName) {
+        MainViewController *me = weakSelf;
+        if (!me || me.current) return nil;   // 有任务在跑宁可不弹，不抢引擎锁
+        Z7Archive *arc = me.hoverArchive;
+        if (!arc) return nil;
+        NSString *dir = [Z7TempRegistry.shared newDirectoryWithPrefix:@"hovermedia" error:NULL];
+        if (!dir) return nil;
+        NSString *base = fileName.lastPathComponent.length ? fileName.lastPathComponent : @"media";
+        NSString *dest = [dir stringByAppendingPathComponent:base];
+        NSLock *lock = Z7EngineLock();
+        [lock lock];
+        NSError *err = nil;
+        BOOL ok = [arc extractItemAtIndex:index toFile:dest callback:nil error:&err];
+        [lock unlock];
+        if (!ok) return nil;
+        return [NSURL fileURLWithPath:dest];
+    };
     self.outline.hoverDelegate = self;
 }
 
 - (void)outline:(NSOutlineView *)outline hoverRow:(NSInteger)row atScreenPoint:(NSPoint)point
 {
+    // 设置窗口里关掉了悬停预览：直接短路。endHover 保证已经弹出的浮窗会收起。
+    if (!Z7HoverPrefEnabled()) {
+        [self.hoverPreview endHover];
+        return;
+    }
     if (row < 0 || self.current || !self.archivePath.length) {
         [self.hoverPreview endHover];
         return;
@@ -4301,6 +4442,10 @@ static const NSUInteger kZ7LogCharLimit = 200000;
     // 打开用的密码只存在这个字段里，与「压缩选项」的加密口令分开：前者是本次
     // 会话的临时凭据（§8.2 不落盘、用完即清），后者是新建归档时的口令。
     self.openPassword = password;
+
+    // 换了别的归档（不是从嵌套包退回来的）：嵌套栈作废——外层状态属于旧归档，
+    // 保留只会让 ⬆ 跳到完全无关的地方。
+    if (!self.restoringNested) self.nestedStack = nil;
 
     self.archivePath = path;
     [self updateArchiveChrome];
@@ -5422,6 +5567,11 @@ static NSString *UniqueArchivePath(NSString *dir, NSString *base, NSString *ext)
         else [self.outline expandItem:n];
         return;
     }
+    // 包内还有包：直接进下一层（ArcZip 同款），而不是解出来外打。
+    if (Z7FileKindIsArchiveName(n.name)) {
+        [self enterNestedArchive:n];
+        return;
+    }
     [self doPreview:nil];
 }
 
@@ -5780,6 +5930,8 @@ static NSString *UniqueArchivePath(NSString *dir, NSString *base, NSString *ext)
 @property (nonatomic, copy) NSString *launchPath;
 /// 菜单栏状态图标。nil 表示当前不显示。
 @property (nonatomic, strong) NSStatusItem *statusItem;
+/// 文件盒的菜单栏图标（第二个常驻图标，ArcZip 文件盒同款；可在 defaults 关掉）。
+@property (nonatomic, strong) NSStatusItem *fileBoxItem;
 /// 首页（未打开任何归档时的窗口）。nil 表示尚未创建过。
 @property (nonatomic, strong) Z7WelcomeController *welcome;
 /// 应用正在退出。退出期间最后一个窗口关闭触发的「回首页」必须让路，
@@ -5799,8 +5951,15 @@ static NSString *UniqueArchivePath(NSString *dir, NSString *base, NSString *ext)
     NSMenu *appMenu = [[NSMenu alloc] init];
     [appMenu addItemWithTitle:L(@"关于 7-Zip") action:@selector(showAbout:) keyEquivalent:@""];
     [appMenu addItem:[NSMenuItem separatorItem]];
-    // ⌘, 是 macOS 上「打开设置」的固定位置，压缩选项属于这一类。
+    // ⌘, 是 macOS 上「打开设置」的固定位置。压缩选项归设置窗口统一入口之前，
+    // ⌘, 一直指向它；现在设置窗口承担「界面与浮层」类设置，压缩选项保持
+    // 自己的面板（它跟归档强相关，放主窗口菜单更合理）。
     [appMenu addItemWithTitle:L(@"压缩选项…") action:@selector(showOptions:) keyEquivalent:@","];
+    // 设置窗口：悬浮预览开关、Mini 底部按钮排列。与压缩选项分开——
+    // 前者是界面行为，后者跟归档参数走。
+    [appMenu addItemWithTitle:L(@"设置…") action:@selector(showSettings:) keyEquivalent:@""];
+    [appMenu addItemWithTitle:L(@"文件盒…") action:@selector(toggleFileBox:) keyEquivalent:@""];
+    [appMenu addItemWithTitle:L(@"密码本…") action:@selector(showVault:) keyEquivalent:@""];
     // Flow 的「安装应用」会读这个开关。默认关闭：移除隔离属性会削弱系统对
     // 首次运行的审查，必须由用户自己决定，不能默认替他做。
     NSMenuItem *quick = [appMenu addItemWithTitle:L(@"快速安装（安装应用时移除隔离属性）")
@@ -5993,10 +6152,14 @@ static NSString *UniqueArchivePath(NSString *dir, NSString *base, NSString *ext)
     if (u) [[NSWorkspace sharedWorkspace] openURL:u];
 }
 
+- (void)showSettings:(id)s
+{
+    [Z7SettingsController.sharedController showSettingsAndActivate];
+}
+
 - (void)showAbout:(id)s
 {
-    NSDictionary *opts = @{
-        NSAboutPanelOptionApplicationName: @"7-Zip",
+    NSDictionary *opts = @{        NSAboutPanelOptionApplicationName: @"7-Zip",
         NSAboutPanelOptionApplicationVersion: [Z7Engine engineVersion],
         NSAboutPanelOptionVersion: [NSString stringWithFormat:@"引擎 %@ · 内嵌 lib7z.dylib",
                                     [Z7Engine engineVersion]],
@@ -6030,6 +6193,7 @@ static NSString *UniqueArchivePath(NSString *dir, NSString *base, NSString *ext)
 
     [self buildMenu];
     [self buildStatusItem];
+    [self buildFileBoxIcon];
 
     // §8.2 SIGTERM / SIGINT 清理：登记表在退出前统一释放临时产物
     signal(SIGTERM, Z7SignalHandler);
@@ -6122,7 +6286,7 @@ static NSString *UniqueArchivePath(NSString *dir, NSString *base, NSString *ext)
         _welcome.onOpen = ^{ [weakSelf welcomeOpenArchive]; };
         _welcome.onCreate = ^{ [weakSelf welcomeCreate]; };
         _welcome.onDropURLs = ^(NSArray<NSURL *> *urls) { [weakSelf welcomeDropURLs:urls]; };
-        _welcome.settingsMenu = ^{ return [weakSelf welcomeGearMenu]; };
+        _welcome.onGear = ^(NSView *anchor) { [weakSelf welcomeShowSettings:anchor]; };
         _welcome.onWindowClose = ^{
             // 首页 + 工作区 + Mini 全都没了 = 用户真的在说再见。
             dispatch_async(dispatch_get_main_queue(), ^{
@@ -6205,41 +6369,10 @@ static NSString *UniqueArchivePath(NSString *dir, NSString *base, NSString *ext)
     [wc.vc receiveExternalURLs:urls];
 }
 
-/// 齿轮菜单。正版这里是一个设置窗口；本应用还没有独立设置页，先用
-/// 「新建 / 打开 / 压缩选项 / 最近 / 关于」顶上（对齐说明里如实标注）。
-- (NSMenu *)welcomeGearMenu
+/// 齿轮 → 设置窗口（与正版一致；此前用「新建/打开/最近/关于」菜单顶替）。
+- (void)welcomeShowSettings:(NSView *)anchor
 {
-    NSMenu *m = [[NSMenu alloc] initWithTitle:@"7-Zip"];
-    NSMenuItem *n = [m addItemWithTitle:L(@"新建归档…") action:@selector(dockNewArchive:) keyEquivalent:@"n"];
-    n.target = self;
-    NSMenuItem *o = [m addItemWithTitle:L(@"打开归档…") action:@selector(dockOpenArchive:) keyEquivalent:@"o"];
-    o.target = self;
-    [m addItem:[NSMenuItem separatorItem]];
-    NSMenuItem *opts = [m addItemWithTitle:L(@"压缩选项…") action:@selector(welcomeShowOptions:) keyEquivalent:@","];
-    opts.target = self;
-    [m addItem:[NSMenuItem separatorItem]];
-    NSArray<NSString *> *recent = Z7RecentPaths();
-    NSUInteger shown = MIN(recent.count, (NSUInteger)5);
-    for (NSUInteger i = 0; i < shown; i++) {
-        NSMenuItem *it = [m addItemWithTitle:recent[i].lastPathComponent
-                                      action:@selector(dockOpenPath:)
-                               keyEquivalent:@""];
-        it.target = self;
-        it.representedObject = recent[i];
-    }
-    if (shown) [m addItem:[NSMenuItem separatorItem]];
-    NSMenuItem *about = [m addItemWithTitle:L(@"关于 7-Zip") action:@selector(showAbout:) keyEquivalent:@""];
-    about.target = self;
-    return m;
-}
-
-- (void)welcomeShowOptions:(id)s
-{
-    Z7WindowController *wc = [self vacantWindowController] ?: [self newWindowAndShow:YES];
-    [wc showWindow:nil];
-    [wc.window makeKeyAndOrderFront:nil];
-    [self closeWelcomeWindow];
-    [wc.vc showOptions:nil];
+    [Z7SettingsController.sharedController showSettingsAndActivate];
 }
 
 /// 可以当投放目标的窗口：还没打开任何归档，也没有任务在跑。
@@ -6456,6 +6589,75 @@ static NSString *UniqueArchivePath(NSString *dir, NSString *base, NSString *ext)
     self.statusItem = item;
 }
 
+/// 文件盒：菜单栏第二个常驻图标，点一下弹出暂存面板（ArcZip 文件盒同款）。
+/// 拖放直接进面板（Z7FileBox 自己接受拖入），图标本身只管「打开盒子」。
+- (void)buildFileBoxIcon
+{
+    if (self.fileBoxItem) return;
+    if (![NSUserDefaults.standardUserDefaults boolForKey:@"Z7FileBoxIconEnabled"] &&
+        [NSUserDefaults.standardUserDefaults objectForKey:@"Z7FileBoxIconEnabled"] != nil) return;
+
+    NSStatusItem *item = [[NSStatusBar systemStatusBar]
+        statusItemWithLength:NSSquareStatusItemLength];
+    NSImage *icon = Symbol(@"tray.full", 15);
+    if (icon) {
+        icon.template = YES;
+        item.button.image = icon;
+    } else {
+        item.button.title = @"Box";
+    }
+    item.button.toolTip = L(@"文件盒：拖文件进面板暂存，回头一次性打包");
+    item.button.target = self;
+    item.button.action = @selector(toggleFileBox:);
+    self.fileBoxItem = item;
+
+    __weak AppDelegate *weakSelf = self;
+    Z7FileBoxController.shared.onCompress = ^(NSArray<NSURL *> *items) {
+        [weakSelf compressFileBoxItems:items];
+    };
+}
+
+- (void)toggleFileBox:(id)s
+{
+    [Z7FileBoxController.shared togglePanel];
+}
+
+- (void)showVault:(id)s
+{
+    [Z7PasswordVaultController.sharedController showVaultAndActivate];
+}
+
+/// 文件盒「打包…」：弹保存面板，用主程序的压缩任务跑（有进度窗、可停止）。
+/// 默认 zip：暂存架的典型去处是分享，zip 兼容性最好。
+- (void)compressFileBoxItems:(NSArray<NSURL *> *)items
+{
+    if (!items.count) return;
+    NSSavePanel *sp = [NSSavePanel savePanel];
+    sp.allowedFileTypes = @[@"zip"];
+    sp.nameFieldStringValue = @"FileBox.zip";
+    sp.message = @"把文件盒暂存的文件打包为";
+    if ([sp runModal] != NSModalResponseOK) return;
+
+    Z7WindowController *wc = [self vacantWindowController] ?: [self newWindowAndShow:YES];
+    [wc showWindow:nil];
+    [wc.window makeKeyAndOrderFront:nil];
+
+    Z7Task *t = [[Z7Task alloc] init];
+    t.kind = Z7TaskKindCreate;
+    t.title = [NSString stringWithFormat:@"正在打包文件盒 → %@",
+               sp.URL.lastPathComponent];
+    t.archivePath = sp.URL.path;
+    NSMutableArray *paths = [NSMutableArray array];
+    for (NSURL *u in items) [paths addObject:u.path];
+    t.inputPaths = paths;
+    Z7CompressionOptions *o = [[Z7CompressionOptions alloc] init];
+    o.format = @"zip";
+    t.options = o;
+    [wc.vc runTask:t after:^(BOOL ok, NSError *error) {
+        [NSApp requestUserAttention:NSInformationalRequest];
+    }];
+}
+
 - (NSMenu *)buildStatusItemMenu
 {
     NSMenu *m = [[NSMenu alloc] init];
@@ -6480,6 +6682,10 @@ static NSString *UniqueArchivePath(NSString *dir, NSString *base, NSString *ext)
 
     [m addItem:[NSMenuItem separatorItem]];
 
+    NSMenuItem *box = [m addItemWithTitle:L(@"文件盒…")
+                                   action:@selector(toggleFileBox:)
+                            keyEquivalent:@""];
+    box.target = self;
     NSMenuItem *show = [m addItemWithTitle:L(@"显示主窗口")
                                     action:@selector(statusShowWindow:)
                              keyEquivalent:@""];

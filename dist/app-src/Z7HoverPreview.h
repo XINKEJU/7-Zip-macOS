@@ -19,6 +19,7 @@ typedef NS_ENUM(NSInteger, Z7HoverPreviewKind) {
     Z7HoverPreviewKindInfo = 0,   // 无法内联渲染：只给名称与元信息
     Z7HoverPreviewKindImage,
     Z7HoverPreviewKindText,
+    Z7HoverPreviewKindMedia,      // 音频 / 视频：浮窗里直接播放
 };
 
 @interface Z7HoverPayload : NSObject
@@ -27,6 +28,10 @@ typedef NS_ENUM(NSInteger, Z7HoverPreviewKind) {
 @property (nonatomic, readonly, copy) NSString *detail;
 @property (nonatomic, readonly, copy, nullable) NSString *text;
 @property (nonatomic, readonly, strong, nullable) NSImage *image;
+/// 仅 Z7HoverPreviewKindMedia：已解到临时目录的媒体文件（生命周期归 Z7TempRegistry）。
+@property (nonatomic, readonly, strong, nullable) NSURL *mediaURL;
+/// 仅 Z7HoverPreviewKindMedia：按扩展名猜的呈现高度——视频 180pt、音频 72pt。
+@property (nonatomic, readonly, assign) BOOL mediaIsVideo;
 @end
 
 /// 由已取到的字节构造 payload。data 为 nil 或 tooLarge 时一律降级为信息卡。
@@ -35,6 +40,11 @@ FOUNDATION_EXPORT Z7HoverPayload *Z7HoverPayloadMake(NSString *title,
                                                      NSString *detail,
                                                      NSData *_Nullable data,
                                                      BOOL tooLarge);
+
+/// 音视频 payload：条目先经 mediaFileProvider 解到临时目录，再把 URL 交进来。
+FOUNDATION_EXPORT Z7HoverPayload *Z7HoverPayloadMakeMedia(NSString *title,
+                                                          NSString *detail,
+                                                          NSURL *mediaURL);
 
 /// 待预览目标。用纯 C 结构而不是直接传 Z7Node：本模块不该知道应用层的树模型。
 typedef struct {
@@ -55,12 +65,19 @@ typedef struct {
 typedef NSData *_Nullable (^Z7HoverDataProvider)(uint32_t index, NSUInteger maxBytes,
                                                  BOOL *tooLarge);
 
+/// 音视频取文件：把条目解到临时目录并返回 URL（生命周期归 Z7TempRegistry）。
+/// 在后台线程调用；返回 nil 时安静地降级为不弹。
+typedef NSURL *_Nullable (^Z7HoverMediaFileProvider)(uint32_t index, NSString *fileName);
+
 @interface Z7HoverPreviewController : NSObject
 
 @property (nonatomic) NSTimeInterval initialDelay;   // 默认 1.0
 @property (nonatomic) NSTimeInterval switchDelay;    // 默认 0.08
 @property (nonatomic) NSTimeInterval hideDelay;      // 默认 0.15
 @property (nonatomic) NSUInteger maxBytes;           // 默认 8 MB
+
+/// 音视频条目走这一路（解到文件而不是读进内存）。nil 时音视频条目降级为信息卡。
+@property (nonatomic, copy, nullable) Z7HoverMediaFileProvider mediaFileProvider;
 
 @property (nonatomic, readonly) NSInteger hoveredRow;   // 当前正在展示的行，无则 NSNotFound
 @property (nonatomic, readonly) NSInteger pendingRow;   // 已排期但尚未展示的行
@@ -92,5 +109,13 @@ typedef NSData *_Nullable (^Z7HoverDataProvider)(uint32_t index, NSUInteger maxB
 /// 生产用浮窗：不抢焦点、不吃鼠标事件、贴光标右下。
 @interface Z7HoverPreviewPanel : NSPanel <Z7HoverPreviewPresenting>
 @end
+
+#pragma mark - 用户开关（设置窗口）
+
+/// 悬停预览的用户开关。关闭后调度入口直接短路，浮窗代码照常编译在位。
+FOUNDATION_EXPORT BOOL Z7HoverPrefEnabled(void);
+FOUNDATION_EXPORT void Z7HoverPrefSetEnabled(BOOL on);
+/// defaults 键，BOOL 型，出厂 YES。
+FOUNDATION_EXPORT NSString * const Z7HoverPrefKey;
 
 NS_ASSUME_NONNULL_END

@@ -21,7 +21,17 @@ typedef NS_ENUM(NSInteger, Z7FileKind) {
     Z7FileKindDocument,
     Z7FileKindFont,
     Z7FileKindApplication,   // .app 包（归档内表现为目录）
+    Z7FileKindAudio,
+    Z7FileKindVideo,
+    Z7FileKindArchive,       // zip/7z/tar.* 等：双击应进入下一层而不是外打
 };
+
+/// 按扩展名判定类型。name 为末段名称（可含路径，取最后一段）。
+/// 大小写不敏感；无扩展名一律 Z7FileKindOther。
+FOUNDATION_EXPORT Z7FileKind Z7FileKindForName(NSString *_Nullable name);
+
+/// 名字是否为引擎可读的归档扩展名（嵌套包进入的判定用）。
+FOUNDATION_EXPORT BOOL Z7FileKindIsArchiveName(NSString *_Nullable name);
 
 /// 按扩展名判定类型。name 为末段名称（可含路径，取最后一段）。
 /// 大小写不敏感；无扩展名一律 Z7FileKindOther。
@@ -29,5 +39,8 @@ FOUNDATION_EXPORT Z7FileKind Z7FileKindForName(NSString *_Nullable name);
 
 /// 能否在浮窗里就地渲染（图片、文本）。文档类只能给信息卡。
 FOUNDATION_EXPORT BOOL Z7FileKindIsInlinePreviewable(Z7FileKind kind);
+
+/// 能否在浮窗里直接播放（音频、视频）。
+FOUNDATION_EXPORT BOOL Z7FileKindIsMediaPreviewable(Z7FileKind kind);
 
 NS_ASSUME_NONNULL_END

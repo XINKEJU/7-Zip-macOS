@@ -24,4 +24,8 @@ FOUNDATION_EXPORT void Z7KeychainForgetPassword(NSString *archivePath);
 /// 「存进去的条目确实挂在这个服务名下」，否则换服务名时会静默丢掉旧密码。
 FOUNDATION_EXPORT NSString *Z7KeychainServiceName(void);
 
+/// 列出所有记住过密码的归档路径（账户名），排序返回。密码本窗口的数据源。
+/// 只列**账户名**不取密码——取每条密码走 Z7KeychainLoadPassword，按需单独走。
+FOUNDATION_EXPORT NSArray<NSString *> *Z7KeychainAllAccounts(void);
+
 NS_ASSUME_NONNULL_END

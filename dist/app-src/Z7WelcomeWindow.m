@@ -318,6 +318,7 @@ static NSColor *WelcomeLavender(void)
 
 - (void)popSettingsFromAnchor:(NSView *)anchor
 {
+    if (self.onGear) { self.onGear(anchor); return; }
     if (!self.settingsMenu) return;
     NSMenu *m = self.settingsMenu();
     if (!m) return;

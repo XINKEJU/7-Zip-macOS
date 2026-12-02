@@ -55,6 +55,10 @@ static NSSet<NSString *> *Z7FontExtensions(void)
     return s;
 }
 
+static NSSet<NSString *> *Z7AudioExtensions(void);
+static NSSet<NSString *> *Z7VideoExtensions(void);
+static NSSet<NSString *> *Z7ArchiveExtensions(void);
+
 Z7FileKind Z7FileKindForName(NSString *_Nullable name)
 {
     if (name.length == 0) return Z7FileKindOther;
@@ -73,6 +77,9 @@ Z7FileKind Z7FileKindForName(NSString *_Nullable name)
     if ([Z7ImageExtensions() containsObject:ext]) return Z7FileKindImage;
     if ([Z7DocumentExtensions() containsObject:ext]) return Z7FileKindDocument;
     if ([Z7TextExtensions() containsObject:ext]) return Z7FileKindText;
+    if ([Z7VideoExtensions() containsObject:ext]) return Z7FileKindVideo;
+    if ([Z7AudioExtensions() containsObject:ext]) return Z7FileKindAudio;
+    if (Z7FileKindIsArchiveName(name)) return Z7FileKindArchive;
 
     // 无扩展名的隐藏文件（.DS_Store 之类）落到这里。它们刻意不参与类型推断：
     // 预览成「文本」只会把一串二进制噪声糊到用户脸上。
@@ -82,4 +89,58 @@ Z7FileKind Z7FileKindForName(NSString *_Nullable name)
 BOOL Z7FileKindIsInlinePreviewable(Z7FileKind kind)
 {
     return kind == Z7FileKindImage || kind == Z7FileKindText;
+}
+
+BOOL Z7FileKindIsMediaPreviewable(Z7FileKind kind)
+{
+    return kind == Z7FileKindAudio || kind == Z7FileKindVideo;
+}
+
+static NSSet<NSString *> *Z7ArchiveExtensions(void)
+{
+    static NSSet<NSString *> *s;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        // 引擎（含树外补格式）可读的包装扩展名。dmg 也在内：上游 7-Zip 自带
+        // HFS/DMG 读取器，`7zz l` 实测能直接列出 DMGTEST 里的条目——挂载那条
+        // hdiutil 通路根本不需要。tar.* 组合扩展名（tgz/txz/…）一并收录。
+        s = Z7SetOf(@[@"zip", @"7z", @"rar", @"tar", @"gz", @"tgz", @"bz2", @"tbz",
+                      @"tbz2", @"xz", @"txz", @"zst", @"tzst", @"lz4", @"br", @"lz",
+                      @"lzip", @"wim", @"cab", @"jar", @"cpio", @"iso", @"dmg",
+                      @"arj", @"lzh"]);
+    });
+    return s;
+}
+
+BOOL Z7FileKindIsArchiveName(NSString *_Nullable name)
+{
+    if (name.length == 0) return NO;
+    NSString *base = name.lastPathComponent.length ? name.lastPathComponent : name;
+    NSString *ext = base.pathExtension.lowercaseString;
+    if (!ext.length) return NO;
+    // tar.gz / tar.bz2 这类双重扩展名：pathExtension 只给最后一段，gz 本身在
+    // 表里，能对上；.tar 单独也在表里。
+    return [Z7ArchiveExtensions() containsObject:ext];
+}
+
+static NSSet<NSString *> *Z7AudioExtensions(void)
+{
+    static NSSet<NSString *> *s;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        s = Z7SetOf(@[@"mp3", @"wav", @"flac", @"aac", @"m4a", @"ogg", @"opus",
+                      @"ape", @"wv", @"wma", @"aiff", @"aif", @"mid", @"midi"]);
+    });
+    return s;
+}
+
+static NSSet<NSString *> *Z7VideoExtensions(void)
+{
+    static NSSet<NSString *> *s;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        s = Z7SetOf(@[@"mp4", @"mov", @"m4v", @"mkv", @"webm", @"avi", @"wmv",
+                      @"flv", @"mpg", @"mpeg", @"ts", @"3gp"]);
+    });
+    return s;
 }

@@ -12,6 +12,57 @@
 #import "Z7Geometry.h"
 #import <QuickLookUI/QuickLookUI.h>
 
+#pragma mark - 底部按钮布局（接口见 Z7MiniWindow.h）
+
+NSString * const Z7MiniFooterDidChangeNotification = @"Z7MiniFooterDidChange";
+
+NSArray<NSString *> *Z7MiniFooterNormalizeLayout(NSArray<NSString *> *ids)
+{
+    // 与 Z7SettingsWindow.m 的设置界面共用同一套规则（那里是调用方）：
+    // 未知丢弃、重复保留首次、缺口按 canonical 顺序补动作、再补隐藏、截断三槽。
+    static NSString * const valid[] = { @"close", @"pin", @"expand", @"none" };
+    NSMutableArray *out = [NSMutableArray array];
+    NSMutableSet *seen = [NSMutableSet set];
+    for (NSString *id_ in ids) {
+        BOOL ok = NO;
+        for (int i = 0; i < 4; i++) if ([id_ isEqualToString:valid[i]]) ok = YES;
+        if (ok && ![seen containsObject:id_] && out.count < 3) {
+            [seen addObject:id_];
+            [out addObject:id_];
+        }
+    }
+    static NSString * const canon[3] = { @"close", @"pin", @"expand" };
+    for (int i = 0; i < 3; i++) {
+        if (out.count >= 3) break;
+        if (![seen containsObject:canon[i]]) {
+            [seen addObject:canon[i]];
+            [out addObject:canon[i]];
+        }
+    }
+    while (out.count < 3) [out addObject:@"none"];
+    return [out copy];
+}
+
+NSArray<NSString *> *Z7MiniFooterLayout(void)
+{
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    static NSString * const keys[3] = { @"Z7MiniFooterLeft", @"Z7MiniFooterMiddle", @"Z7MiniFooterRight" };
+    NSMutableArray *raw = [NSMutableArray array];
+    for (int i = 0; i < 3; i++) [raw addObject:[d stringForKey:keys[i]] ?: @""];
+    for (NSString *v in raw) if (!v.length) return @[ @"close", @"pin", @"expand" ];
+    return Z7MiniFooterNormalizeLayout(raw);
+}
+
+void Z7MiniFooterSetLayout(NSArray<NSString *> *ids)
+{
+    NSArray *norm = Z7MiniFooterNormalizeLayout(ids);
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    static NSString * const keys[3] = { @"Z7MiniFooterLeft", @"Z7MiniFooterMiddle", @"Z7MiniFooterRight" };
+    for (int i = 0; i < 3; i++) [d setObject:norm[i] forKey:keys[i]];
+    [[NSNotificationCenter defaultCenter]
+        postNotificationName:Z7MiniFooterDidChangeNotification object:nil];
+}
+
 #pragma mark - 归档图标
 
 /// 头部那个白色纸片图标：白纸 + 右上折角 + 格式缩写。
@@ -442,6 +493,10 @@ static NSImage *Z7ArchiveDocImage(NSString *formatText, NSSize size)
     NSMutableArray<NSString *> *_forwardStack;
     NSString *_browsePath;                              // @"" = 归档根
     NSString *_formatName;
+    // 嵌套归档栈：元素 @{@"archive": 外层路径, @"dir": 外层目录}。进包压栈，⬆ 弹栈。
+    NSMutableArray<NSDictionary<NSString *, NSString *> *> *_nestedStack;
+    // 从嵌套包退回时，reloadArchive 完成后要跳回的目录（一次性）。
+    NSString *_pendingRestoreDir;
     NSUInteger _totalItems;
     BOOL _loading;
     NSTimeInterval _toastToken;
@@ -473,10 +528,16 @@ static NSImage *Z7ArchiveDocImage(NSString *formatText, NSSize size)
     self = [super initWithWindow:w];
     if (!self) return nil;
 
+    // 设置窗口里换了按钮排列：立即重排，不需要关掉重开。
+    [[NSNotificationCenter defaultCenter]
+        addObserver:self selector:@selector(footerLayoutChanged:)
+               name:Z7MiniFooterDidChangeNotification object:nil];
+
     _archivePath = [path copy];
     _children = [NSMutableDictionary dictionary];
     _backStack = [NSMutableArray array];
     _forwardStack = [NSMutableArray array];
+    _nestedStack = [NSMutableArray array];
     _browsePath = @"";
     _viewMode = 1;                 // 默认列表：与视图切换控件初始选中段一致
     _engineLock = [[NSLock alloc] init];
@@ -530,7 +591,7 @@ static NSImage *Z7ArchiveDocImage(NSString *formatText, NSSize size)
     [_root addSubview:_header];
 
     _archiveIcon = [[NSImageView alloc] initWithFrame:NSZeroRect];
-    _archiveIcon.image = Z7ArchiveDocImage(@"ZIP", NSMakeSize(38, 44));
+    _archiveIcon.image = Z7ArchiveDocImage(@"", NSMakeSize(38, 44));
     _archiveIcon.imageScaling = NSImageScaleProportionallyUpOrDown;
     [_header addSubview:_archiveIcon];
 
@@ -792,7 +853,10 @@ static NSImage *Z7ArchiveDocImage(NSString *formatText, NSSize size)
             me->_formatName = fmt;
             me->_totalItems = all.count;
             [me rebuildChildrenFromItems:all];
-            [me enterDirectory:@"" resetHistory:YES];
+            // 从嵌套包退回时跳回外层目录；正常装载进根。
+            NSString *restore = me->_pendingRestoreDir;
+            me->_pendingRestoreDir = nil;
+            [me enterDirectory:restore ?: @"" resetHistory:YES];
             [me updateChrome];
             [me showToast:@"文件列表已就绪"];
         });
@@ -938,9 +1002,37 @@ static NSImage *Z7ArchiveDocImage(NSString *formatText, NSSize size)
 
 - (void)goUp
 {
+    // 在一层嵌套包的根上：⬆ 退回外层归档并恢复当时的目录。
+    if ([_browsePath isEqualToString:@""] && _nestedStack.count) {
+        NSDictionary<NSString *, NSString *> *s = _nestedStack.lastObject;
+        [_nestedStack removeLastObject];
+        _archivePath = s[@"archive"];
+        _pendingRestoreDir = s[@"dir"] ?: @"";
+        [self reloadArchive];
+        return;
+    }
     NSString *parent = _browsePath.stringByDeletingLastPathComponent;
     if ([_browsePath isEqualToString:@""]) return;
     [self enterDirectory:parent];
+}
+
+/// 双击包内归档：解到临时目录，在本浮层里挂为新文档进下一层（外层压栈）。
+- (void)enterNestedArchive:(Z7MiniItem *)it
+{
+    if (!it || it.isDirectory) return;
+    NSString *outerPath = self.archivePath;
+    NSString *outerDir = _browsePath ?: @"";
+    __weak Z7MiniController *weakSelf = self;
+    [self extractOne:it displayName:it.name then:^(NSString *path) {
+        Z7MiniController *me = weakSelf;
+        if (!me) return;
+        [me->_nestedStack addObject:@{@"archive": outerPath ?: @"",
+                                      @"dir": outerDir ?: @""}];
+        me->_archivePath = [path copy]; // path 来自 extractOne 的 then（落盘文件）
+
+        me->_password = nil;   // 内层包的密码是另一回事，先当它没加密
+        [me reloadArchive];
+    }];
 }
 
 #pragma mark 界面刷新
@@ -953,6 +1045,12 @@ static NSImage *Z7ArchiveDocImage(NSString *formatText, NSSize size)
     NSString *fmt = _formatName.length ? [_formatName uppercaseString] : @"压缩包";
     _subtitleLabel.stringValue = [NSString stringWithFormat:@"%@ 压缩包 · %lu 个项目",
                                   fmt, (unsigned long)_totalItems];
+
+    // 图标纸片上的缩写随格式变（ZIP / 7Z / RAR / DMG / ISO…），与副标题同源。
+    // 建视图时格式名还没读到（reloadArchive 是异步的），所以放这里每次刷新。
+    NSString *abbr = _formatName.length ? _formatName.uppercaseString : @"ZIP";
+    if (abbr.length > 4) abbr = [abbr substringToIndex:4];
+    _archiveIcon.image = Z7ArchiveDocImage(abbr, NSMakeSize(38, 44));
 
     NSArray *crumbs = Z7CrumbsForPath(name, _browsePath);
     [_crumbs updateWithCrumbs:crumbs canBack:_backStack.count > 0
@@ -1061,9 +1159,20 @@ static NSImage *Z7ArchiveDocImage(NSString *formatText, NSSize size)
     _footer.frame = NSMakeRect(0, H - Z7MiniFooterHeight, W, Z7MiniFooterHeight);
     const CGFloat bs = 34.0;
     const CGFloat fy = floor((Z7MiniFooterHeight - bs) / 2.0) - 2.0;
-    _closeBtn.frame = NSMakeRect(16, fy, bs, bs);
-    _pinBtn.frame = NSMakeRect(16 + bs + 8, fy, bs, bs);
-    _expandBtn.frame = NSMakeRect(16 + (bs + 8) * 2, fy, bs, bs);
+    // 按钮排列与显隐来自设置窗口（Z7MiniFooterLayout，defaults 持久化）。
+    // 没配置过就是出厂顺序 ✕ / 图钉 / 放大，与正版默认一致。
+    NSDictionary<NSString *, NSView *> *btnById = @{
+        @"close": _closeBtn, @"pin": _pinBtn, @"expand": _expandBtn,
+    };
+    CGFloat fx = 16.0;
+    for (NSString *ident in Z7MiniFooterLayout()) {
+        NSView *b = btnById[ident];
+        b.hidden = !b;
+        if (b) {
+            b.frame = NSMakeRect(fx, fy, bs, bs);
+            fx += bs + 8.0;
+        }
+    }
 
     // 右下：白胶囊贴右边缘，Flow 紫胶囊紧挨在它左边。
     [_footerBar sizeToFitContent];
@@ -1171,6 +1280,7 @@ static NSImage *Z7ArchiveDocImage(NSString *formatText, NSSize size)
     [self syncSelectionFromGrid];
     Z7MiniItem *n = _items[(NSUInteger)ip.item];
     if (n.isDirectory) [self enterDirectory:n.path];
+    else if (Z7FileKindIsArchiveName(n.name)) [self enterNestedArchive:n];
     else [self doPreview:nil];
 }
 
@@ -1304,6 +1414,11 @@ static NSImage *Z7ArchiveDocImage(NSString *formatText, NSSize size)
         [self enterDirectory:it.path];
         return;
     }
+    // 包内还有包：进下一层（ArcZip 同款），而不是解出来外打。
+    if (Z7FileKindIsArchiveName(it.name)) {
+        [self enterNestedArchive:it];
+        return;
+    }
     if (it.kind == Z7FileKindApplication) { [self performFlowKind:Z7FlowActionInstallApp on:it]; return; }
     if (it.kind == Z7FileKindFont)        { [self performFlowKind:Z7FlowActionInstallFont on:it]; return; }
     [self performFlowKind:Z7FlowActionOpenWithDefaultApp on:it];
@@ -1342,9 +1457,17 @@ static NSImage *Z7ArchiveDocImage(NSString *formatText, NSSize size)
 
 #pragma mark 动作
 
+/// 设置窗口改了按钮排列。重排即可：按钮本身早已建好，layoutMini 按
+/// Z7MiniFooterLayout() 摆位置、按 @\"none\" 决定显隐。
+- (void)footerLayoutChanged:(NSNotification *)n
+{
+    [self layoutMini];
+}
+
 - (void)doClose:(id)s
 {
     [_hover dismiss];
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
     [self.window close];
 }
 
@@ -1492,11 +1615,19 @@ static NSImage *Z7ArchiveDocImage(NSString *formatText, NSSize size)
     });
 }
 
+// displayName：落盘文件名。嵌套包进入用它（包名要原样显示，不能带 mini_N_ 前缀）。
 - (void)extractOne:(Z7MiniItem *)item then:(void (^)(NSString *path))then
 {
+    [self extractOne:item displayName:[NSString stringWithFormat:@"mini_%u_%@",
+                                                item.index, item.name]
+                 then:then];
+}
+
+- (void)extractOne:(Z7MiniItem *)item displayName:(NSString *)displayName
+              then:(void (^)(NSString *path))then
+{
     if (!item || item.index == UINT32_MAX) return;
-    NSString *dest = [[Z7TempRegistry shared] newFileURLForName:
-                      [NSString stringWithFormat:@"mini_%u_%@", item.index, item.name]];
+    NSString *dest = [[Z7TempRegistry shared] newFileURLForName:displayName];
     if (!dest) return;
 
     NSString *path = self.archivePath;
