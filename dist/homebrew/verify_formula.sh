@@ -36,7 +36,7 @@ VERSION="26.03"
 # upstream 7-Zip version (26.03), while the tag carries the port's revision
 # suffix. Keep them apart, otherwise a re-release forces a rename of every
 # artefact and breaks the `version` assertion in the formula's test block.
-TAG="v26.03.1"
+TAG="v26.03.2"
 
 PREFIX="$(mktemp -d)/prefix"
 TARBALL="$DIST/7zip-macos-$VERSION-macos-arm64.tar.gz"

@@ -1032,6 +1032,94 @@ NSTrackingArea *area = [[NSTrackingArea alloc] initWithRect:NSZeroRect
 滚动后落到错误的位置；带这个标志时矩形由 AppKit 按可见区域自动维护，也不必在
 每次复用时重建（重建容易叠层，导致一次移动收到多次 `mouseEntered:`）。
 
+### 坑点 41：`selectionHighlightStyle = None` 会让 `drawSelectionInRect:` 永不执行
+
+要做「圆角、内缩」的选中条（系统默认是通栏方角），直觉是让 row view 重写
+`drawSelectionInRect:`，同时把表格的 `selectionHighlightStyle` 设成 None 以免系统
+再画一层。结果：**选中行完全没有底色**，而 cell 里的文字已经按「选中」变成白色——
+白字白底，什么都看不见。
+
+原因很简单：`None` 的含义是「表格不参与选中绘制」，AppKit 因此**根本不调用**
+`drawSelectionInRect:`。反过来设成 Regular，系统又会先铺一层自己的 emphasis，
+再把自绘的圆角叠上去，看起来是两个底。
+
+可用的组合只有一种：
+
+```objc
+table.selectionHighlightStyle = NSTableViewSelectionHighlightStyleNone;
+// rowView 里：
+- (void)drawBackgroundInRect:(NSRect)r   // ← 只用这个
+{
+    if (!self.isSelected && !self.hovered) return;
+    NSBezierPath *p = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, 8, 2)
+                                                     xRadius:8 yRadius:8];
+    [(self.isSelected ? Z7RowSelection() : Z7RowHover()) setFill];
+    [p fill];
+}
+```
+
+选中与悬停都走 `drawBackgroundInRect:`（它在任何 highlightStyle 下都会被调用），
+**不要**同时实现 `drawSelectionInRect:`——两个都写时只有一个会跑，而哪个跑取决于
+style，改 style 时行为会静默变化。
+
+### 坑点 42：`NSCollectionViewItem` 的 view 是懒加载的，`itemSize` 与 view 宽度不是一回事
+
+在 `collectionView:itemForRepresentedObjectAtIndexPath:` 里拿到 item 就直接配置：
+
+```objc
+Z7MiniGridItem *it = [cv makeItemWithIdentifier:@"gi" forIndexPath:ip];
+it.caption.stringValue = n.name;      // ← caption 还是 nil，赋值静默丢失
+```
+
+`NSCollectionViewItem.view` 直到第一次被访问才创建。在 `registerClass:` 路径下，
+这个时机在「配置数据」之后。表现是网格里只有图标、名称永远空白，而代码看起来
+完全正常。
+
+两个修正：
+
+1. 在配置方法开头**显式建视图**（本项目用 `ensureView`，见 `_caption` 的判断），
+   不依赖 `loadView:` 的调用时机；
+2. 排版用 **Auto Layout 或 `willDisplayItem:` 里再算一次**。collectionView 给 item
+   设 frame 之前 `bounds` 是 0，这时算出来的位置全是 0；而且
+   `viewDidLayout` 不一定被调用（item 不是普通的 view controller 生命周期）。
+
+配套一个坑：**格子尺寸变化后要 `[layout invalidateLayout]`**。collectionView 在
+宽度为 0 时会按最小宽度布一次，之后即使 frame 变宽，栏位宽度不会自动重算，
+表现为整个网格挤在左边、右边留一大片空白。
+
+再配一个：网格模式的窗口高度**不能沿用列表的行高**去算。按 44pt 算出来的高度
+装不下 96pt 的格子，collectionView 会把格子压扁，名称被裁掉——看起来像「名称没显示」，
+其实是根本没空间。
+
+### 坑点 43：命令行参数用 `afterDelay:` 打开文件，会让启动时多开一个空窗口
+
+`main()` 里为了等 AppKit 启动完成，常写成：
+
+```objc
+[delegate performSelector:@selector(openPathOnLaunch:) withObject:path afterDelay:0.4];
+```
+
+而 `applicationDidFinishLaunching:` 里「没有窗口就补一个空窗口」的判断如果只看
+`windowControllers.count`，它会在 0 秒时执行——那时参数还没被处理，于是先开一个
+空工作区，0.4 秒后再弹出归档窗口。用户看到两个窗口，其中一个写着「未打开归档」。
+
+修法是把「这次启动带了文件」变成一个**同步可见的事实**：
+
+```objc
+// main()
+delegate.launchPath = a;                     // 同步记下
+[delegate performSelector:... afterDelay:0.4];
+
+// didFinishLaunching
+dispatch_after(..., 0.2, ^{
+    if (self.launchPath.length) return;      // 有启动文件，不补空窗口
+    if (self.windowControllers.count == 0 && self.miniControllers.count == 0) { ... }
+});
+```
+
+顺带把 `dispatch_async` 换成 `dispatch_after(0.2s)`：`application:openURLs:` 在部分
+启动路径上晚于 `didFinishLaunching` 到达，一个 runloop 的顺延并不够。
+
 ## 二·补：内嵌引擎库的构建顺序
 
 应用依赖三个产物，顺序固定：
