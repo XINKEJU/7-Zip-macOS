@@ -775,6 +775,23 @@
 
 - (void)showToast:(NSString *)text
 {
+    // 浮层只有一两行内容时，底部上方的「吐司」会正好压在那一行上。
+    // 这时改为借用副标题（那里本来就是「ZIP 压缩包 · N 个项目」的位置），
+    // 既说清了状态，也不遮内容。
+    const CGFloat listH = MAX(0, NSHeight(_root.bounds) - Z7MiniHeaderHeight
+                                 - Z7MiniCrumbHeight - Z7MiniFooterHeight - 4);
+    if (listH < 60 && _subtitleLabel) {
+        NSString *original = _subtitleLabel.stringValue;
+        _subtitleLabel.stringValue = text ?: @"";
+        _toastToken += 1;
+        NSTimeInterval token = _toastToken;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.8 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            if (token == self->_toastToken) self->_subtitleLabel.stringValue = original;
+        });
+        return;
+    }
+
     _toast.stringValue = text ?: @"";
     _toast.alphaValue = 1.0;
     [self layoutMini];
