@@ -1248,7 +1248,8 @@ typedef NS_ENUM(NSInteger, Z7WorkspaceView) {
 @property (nonatomic, strong) Z7PillButton *flowPill;
 @property (nonatomic, strong) Z7PillButton *extractAllPill;
 @property (nonatomic, strong) Z7PillButton *previewPill;
-@property (nonatomic, strong) NSSegmentedControl *viewSwitch;
+@property (nonatomic, strong) NSSegmentedControl *viewSwitch;   // 旧控件，已不用
+@property (nonatomic, strong) Z7IconSegmented *iconSegmented;
 @property (nonatomic, assign) NSInteger viewMode;              // Z7WorkspaceView*
 @property (nonatomic, copy) NSString *currentDirPath;          // @"" = 归档根
 @property (nonatomic, strong) NSArray<Z7Node *> *currentDirNodes;
@@ -2606,7 +2607,9 @@ static void Z7SelectPopupTitle(NSPopUpButton *p, NSString *title)
     // 内容区再切成：面包屑（顶部 34pt）＋ 左内容 ＋ 右侧详情面板 ＋ 悬浮动作条（覆盖）。
     // 窄窗时收起详情面板：它固定 208pt，窗口 460pt 时会把列表压到 240pt 以下，
     // 那时「看清文件名」比「看到文件信息」重要。
-    const CGFloat crumbH = 34.0;
+    // 40 而不是 34：整条背景是 36 高（上下各留 2），34 会让它贴边、上下的
+    // 圆角被内容区切掉一半。
+    const CGFloat crumbH = 40.0;
     const CGFloat gap = 12.0;
     const BOOL showPane = (NSWidth(r) >= 620.0) && self.archivePath.length > 0;
     const CGFloat paneW = showPane ? Z7DetailPaneWidth : 0.0;
@@ -2868,6 +2871,8 @@ static NSString *Z7ShortDate(NSDate *d)
     __weak MainViewController *weakSelf = self;
 
     self.crumbBar = [[Z7BreadcrumbBar alloc] initWithFrame:NSZeroRect];
+    // 整条浅底：ArcZip 的面包屑是一整条，不是几个漂浮的灰块。
+    self.crumbBar.showsToolbarBackground = YES;
     self.crumbBar.onBack = ^{ [weakSelf dirGoBack]; };
     self.crumbBar.onForward = ^{ [weakSelf dirGoForward]; };
     self.crumbBar.onUp = ^{ [weakSelf dirGoUp]; };
@@ -2947,19 +2952,19 @@ static NSString *Z7ShortDate(NSDate *d)
 
     // 视图切换：三段单选的图标控件。用 NSSegmentedControl 而不是三个按钮，
     // 因为「三选一」的语义、键盘左右切换、辅助功能角色系统都已经做对了。
-    self.viewSwitch = [NSSegmentedControl
-        segmentedControlWithImages:@[[self viewSwitchImage:@"square.grid.2x2"],
-                                     [self viewSwitchImage:@"list.bullet"],
-                                     [self viewSwitchImage:@"rectangle.split.3x1"]]
-                      trackingMode:NSSegmentSwitchTrackingSelectOne
-                            target:self
-                            action:@selector(viewModeChanged:)];
-    self.viewSwitch.segmentStyle = NSSegmentStyleSeparated;
-    self.viewSwitch.selectedSegment = self.viewMode;
-    for (NSInteger i = 0; i < 3; i++) {
-        [self.viewSwitch setWidth:30 forSegment:i];
-    }
-    self.viewSwitch.toolTip = @"图标 / 列表 / 分栏";
+    // 三个裸图标 + 紫色选中段。ArcZip 的工具栏里就是这种：没有分段控件的外框，
+    // 只看得见图标，选中的那一个是紫底圆角。
+    Z7IconSegmented *seg = [[Z7IconSegmented alloc] initWithFrame:NSZeroRect];
+    seg.symbolNames = @[@"square.grid.2x2", @"list.bullet", @"rectangle.split.3x1"];
+    seg.selectedIndex = self.viewMode;
+    seg.segmentWidth = 32.0;
+    seg.toolTip = @"图标 / 列表 / 分栏";
+    __weak MainViewController *weakSeg = self;
+    seg.onChange = ^(NSInteger idx) {
+        [weakSeg setViewModeFromSegment:idx];
+    };
+    self.iconSegmented = seg;
+    self.viewSwitch = nil;
 }
 
 - (NSImage *)viewSwitchImage:(NSString *)name
@@ -2968,6 +2973,16 @@ static NSString *Z7ShortDate(NSDate *d)
     NSImageSymbolConfiguration *cfg =
         [NSImageSymbolConfiguration configurationWithPointSize:12 weight:NSFontWeightMedium];
     return [img imageWithSymbolConfiguration:cfg];
+}
+
+- (void)setViewModeFromSegment:(NSInteger)m
+{
+    if (m == self.viewMode) return;
+    self.viewMode = m;
+    [[NSUserDefaults standardUserDefaults] setInteger:m forKey:@"Z7WorkspaceViewMode"];
+    [self updateEmptyState];
+    [self refreshWorkspace];
+    [self layoutContentFrames];
 }
 
 - (void)viewModeChanged:(id)s
@@ -3323,6 +3338,7 @@ static NSString *Z7ShortDate(NSDate *d)
         NSString *kind = [NSString stringWithFormat:@"%@ 压缩包",
                           self.archivePath.pathExtension.length
                               ? self.archivePath.pathExtension.uppercaseString : @"归档"];
+        [self.detailPane setHeaderText:@"压缩包详情"];
         [self.detailPane showIcon:[[NSWorkspace sharedWorkspace] iconForFile:self.archivePath]
                             title:self.archivePath.lastPathComponent
                              kind:kind
@@ -3351,6 +3367,7 @@ static NSString *Z7ShortDate(NSDate *d)
         case Z7FileKindDocument: kind = @"文档"; break;
         default: break;
     }
+    [self.detailPane setHeaderText:@"项目详情"];
     [self.detailPane showIcon:[self symbolForNode:n]
                         title:n.displayName
                          kind:kind
@@ -3547,13 +3564,11 @@ static NSString *Z7ShortDate(NSDate *d)
 
 - (NSArray<NSToolbarItemIdentifier> *)toolbarDefaultItemIdentifiers:(NSToolbar *)tb
 {
-    // 顺序即溢出优先级：窗口是固定的紧凑尺寸，排在后面的项会被收进「>>」。
-    // 压缩选项是高频入口（也是 ⌘, 的落点），与「新建归档」成对放在常驻区，
-    // 不留在溢出菜单里。
-    return @[@"open", @"new", @"options", NSToolbarSpaceItemIdentifier,
-             @"extract", @"add", @"delete", @"test",
-             NSToolbarFlexibleSpaceItemIdentifier,
-             @"viewmode", @"search", @"log"];
+    // 默认只放三个：视图切换、删除、搜索，并且靠右。
+    // ArcZip 的工具栏就是这样——打开/新建/解压都在菜单里，工具栏留给
+    // 「换个看法」和「找一个东西」。其余项仍在 allowed 里，用户可右键自行加回。
+    return @[NSToolbarFlexibleSpaceItemIdentifier,
+             @"viewmode", @"delete", @"search"];
 }
 
 - (NSArray<NSToolbarItemIdentifier> *)toolbarAllowedItemIdentifiers:(NSToolbar *)tb
@@ -3568,14 +3583,14 @@ static NSString *Z7ShortDate(NSDate *d)
  willBeInsertedIntoToolbar:(BOOL)flag
 {
     if ([ident isEqualToString:@"viewmode"]) {
-        NSView *box = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 96, 26)];
-        self.viewSwitch.translatesAutoresizingMaskIntoConstraints = NO;
-        [box addSubview:self.viewSwitch];
+        NSView *box = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 104, 28)];
+        self.iconSegmented.translatesAutoresizingMaskIntoConstraints = NO;
+        [box addSubview:self.iconSegmented];
         [NSLayoutConstraint activateConstraints:@[
-            [box.widthAnchor constraintEqualToConstant:96],
-            [box.heightAnchor constraintEqualToConstant:26],
-            [self.viewSwitch.centerXAnchor constraintEqualToAnchor:box.centerXAnchor],
-            [self.viewSwitch.centerYAnchor constraintEqualToAnchor:box.centerYAnchor],
+            [box.widthAnchor constraintEqualToConstant:104],
+            [box.heightAnchor constraintEqualToConstant:28],
+            [self.iconSegmented.centerXAnchor constraintEqualToAnchor:box.centerXAnchor],
+            [self.iconSegmented.centerYAnchor constraintEqualToAnchor:box.centerYAnchor],
         ]];
         NSToolbarItem *it = [[NSToolbarItem alloc] initWithItemIdentifier:ident];
         it.label = @"视图";

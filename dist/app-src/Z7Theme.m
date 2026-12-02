@@ -48,9 +48,11 @@ NSColor *Z7PaneTint(void)
     static NSColor *c;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
+        // 中性灰白，不是淡紫：ArcZip 的详情面板是「比内容区略亮一层」的灰，
+        // 紫色只出现在选中态与视图切换上。整块紫会让人误以为那是一个警告区。
         c = Z7Dynamic(@"Z7PaneTint",
-                      [NSColor colorWithSRGBRed:0.957 green:0.949 blue:0.991 alpha:1.0],
-                      [NSColor colorWithSRGBRed:0.165 green:0.145 blue:0.215 alpha:1.0]);
+                      [NSColor colorWithSRGBRed:0.965 green:0.965 blue:0.973 alpha:1.0],
+                      [NSColor colorWithSRGBRed:0.145 green:0.145 blue:0.160 alpha:1.0]);
     });
     return c;
 }
@@ -583,13 +585,21 @@ static NSImage *Z7KeyCapImage(NSString *text, BOOL onTint)
 {
     const BOOL bar = self.showsToolbarBackground;
     NSFont *font = [NSFont systemFontOfSize:(bar ? 13.0 : 11.5)];
-    NSColor *fg = bar ? [NSColor labelColor] : [NSColor secondaryLabelColor];
-    for (NSButton *chip in _chips) {
+    for (NSUInteger i = 0; i < _chips.count; i++) {
+        NSButton *chip = _chips[(NSUInteger)i];
+        // 路径片段在 ArcZip 里是可点的蓝色链接，前面带一个彩色小图标
+        // （归档是文档、目录是文件夹）。全灰的文字看不出「这里能点」。
+        const BOOL isRoot = (i == 0);
         chip.font = font;
+        chip.image = Z7Symbol(isRoot ? @"doc.fill" : @"folder.fill", bar ? 12.0 : 11.0,
+                              NSFontWeightMedium);
+        chip.imagePosition = NSImageLeading;
+        chip.imageHugsTitle = YES;
+        chip.contentTintColor = isRoot ? Z7Accent() : [NSColor systemBlueColor];
         chip.attributedTitle = [[NSAttributedString alloc] initWithString:chip.title ?: @""
                                                              attributes:@{
             NSFontAttributeName: font,
-            NSForegroundColorAttributeName: fg,
+            NSForegroundColorAttributeName: [NSColor linkColor],
         }];
     }
     [self setNeedsLayout:YES];
@@ -640,7 +650,8 @@ static NSImage *Z7KeyCapImage(NSString *text, BOOL onTint)
     CGFloat total = padX;
     for (NSButton *chip in _chips) {
         CGFloat w = ceil([chip.title sizeWithAttributes:@{NSFontAttributeName: chipFont}].width)
-                    + (bar ? 8.0 : 12.0);
+                    + (bar ? 8.0 : 12.0)
+                    + (chip.image ? ceil(chip.image.size.width) + 4.0 : 0.0);
         [widths addObject:@(w)];
         total += w + sepW;
     }
@@ -838,6 +849,8 @@ static NSImage *Z7KeyCapImage(NSString *text, BOOL onTint)
 
 @implementation Z7DetailPane {
     NSImageView *_icon;
+    NSView *_iconBox;
+    NSTextField *_header;
     NSTextField *_title;
     NSTextField *_kind;
     NSView *_rule;
@@ -851,20 +864,36 @@ static NSImage *Z7KeyCapImage(NSString *text, BOOL onTint)
         self.layer.cornerRadius = 12.0;
         self.layer.backgroundColor = Z7PaneTint().CGColor;
 
+        // 面板顶部的小标题（「压缩包详情」/「项目详情」）。没有它时，右侧这一块
+        // 从空白开始，用户看不出这是「另一个区域」还是「列表的剩余部分」。
+        _header = [NSTextField labelWithString:@"详情"];
+        _header.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold];
+        _header.textColor = [NSColor secondaryLabelColor];
+        _header.translatesAutoresizingMaskIntoConstraints = NO;
+
+        // 图标垫一层淡紫圆角底：ArcZip 的详情面板里那块大图标就是这种
+        // 「淡紫卡片 + 白色纸片」的组合，纯白纸片贴在灰白面板上会显得空。
+        _iconBox = [[NSView alloc] initWithFrame:NSZeroRect];
+        _iconBox.wantsLayer = YES;
+        _iconBox.layer.cornerRadius = 12.0;
+        NSColor *tint = Z7Accent();
+        _iconBox.layer.backgroundColor = [tint colorWithAlphaComponent:0.10].CGColor;
+        _iconBox.translatesAutoresizingMaskIntoConstraints = NO;
+
         _icon = [[NSImageView alloc] initWithFrame:NSZeroRect];
         _icon.imageScaling = NSImageScaleProportionallyUpOrDown;
         _icon.translatesAutoresizingMaskIntoConstraints = NO;
 
         _title = [NSTextField wrappingLabelWithString:@""];
-        _title.font = [NSFont systemFontOfSize:13.5 weight:NSFontWeightSemibold];
+        _title.font = [NSFont systemFontOfSize:15.0 weight:NSFontWeightSemibold];
         _title.textColor = [NSColor labelColor];
-        _title.alignment = NSTextAlignmentCenter;
+        _title.alignment = NSTextAlignmentLeft;
         _title.translatesAutoresizingMaskIntoConstraints = NO;
 
         _kind = [NSTextField labelWithString:@""];
         _kind.font = [NSFont systemFontOfSize:11];
         _kind.textColor = [NSColor secondaryLabelColor];
-        _kind.alignment = NSTextAlignmentCenter;
+        _kind.alignment = NSTextAlignmentLeft;
         _kind.translatesAutoresizingMaskIntoConstraints = NO;
 
         _rule = [[NSView alloc] initWithFrame:NSZeroRect];
@@ -878,14 +907,22 @@ static NSImage *Z7KeyCapImage(NSString *text, BOOL onTint)
         _rows.spacing = 9;
         _rows.translatesAutoresizingMaskIntoConstraints = NO;
 
-        for (NSView *v in @[_icon, _title, _kind, _rule, _rows]) [self addSubview:v];
+        for (NSView *v in @[_header, _iconBox, _title, _kind, _rule, _rows]) [self addSubview:v];
+        [_iconBox addSubview:_icon];
         [NSLayoutConstraint activateConstraints:@[
-            [_icon.centerXAnchor constraintEqualToAnchor:self.centerXAnchor],
-            [_icon.topAnchor constraintEqualToAnchor:self.topAnchor constant:22],
-            [_icon.widthAnchor constraintEqualToConstant:84],
-            [_icon.heightAnchor constraintEqualToConstant:84],
+            [_header.topAnchor constraintEqualToAnchor:self.topAnchor constant:14],
+            [_header.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:14],
 
-            [_title.topAnchor constraintEqualToAnchor:_icon.bottomAnchor constant:12],
+            [_iconBox.centerXAnchor constraintEqualToAnchor:self.centerXAnchor],
+            [_iconBox.topAnchor constraintEqualToAnchor:_header.bottomAnchor constant:12],
+            [_iconBox.widthAnchor constraintEqualToConstant:104],
+            [_iconBox.heightAnchor constraintEqualToConstant:104],
+            [_icon.centerXAnchor constraintEqualToAnchor:_iconBox.centerXAnchor],
+            [_icon.centerYAnchor constraintEqualToAnchor:_iconBox.centerYAnchor],
+            [_icon.widthAnchor constraintEqualToConstant:76],
+            [_icon.heightAnchor constraintEqualToConstant:76],
+
+            [_title.topAnchor constraintEqualToAnchor:_iconBox.bottomAnchor constant:12],
             [_title.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:12],
             [_title.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-12],
 
@@ -907,6 +944,11 @@ static NSImage *Z7KeyCapImage(NSString *text, BOOL onTint)
 }
 
 - (BOOL)isFlipped { return YES; }
+
+- (void)setHeaderText:(NSString *)text
+{
+    _header.stringValue = text.length ? text : @"详情";
+}
 
 - (void)showIcon:(NSImage *)icon
            title:(NSString *)title

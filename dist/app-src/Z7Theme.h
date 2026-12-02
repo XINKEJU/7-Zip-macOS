@@ -147,6 +147,9 @@ NSImage *Z7Symbol(NSString *name, CGFloat pointSize, NSFontWeight weight);
 /// 工作区右侧的详情面板：大图标/预览图 + 标题 + 类型 + 字段表。
 @interface Z7DetailPane : NSView
 
+/// 面板顶部的小标题（「压缩包详情」/「项目详情」）。
+- (void)setHeaderText:(NSString *)text;
+
 /// rows 里每一项是 @[字段名, 值]。
 - (void)showIcon:(nullable NSImage *)icon
            title:(NSString *)title
