@@ -58,7 +58,13 @@ NSImage *Z7Symbol(NSString *name, CGFloat pointSize, NSFontWeight weight);
 
 /// YES 时为紫底白字（Flow 主动作），NO 时为浅底深字（次要动作）。
 @property (nonatomic, assign) BOOL tinted;
-/// 右侧键位提示，如 @"⏎" / @"空格"；nil 表示不显示。
+/// YES 时**不画自己的底**，只画内容（图标 + 文字 + 键帽）。
+///
+/// 为什么需要它：ArcZip 的底部是一个白色胶囊条，里面并排放「预览 空格」和
+/// 「全部解压 ⏎」两段。两个各自带底的胶囊塞进同一个胶囊条会形成「胶囊套胶囊」，
+/// 视觉上是两层轮廓。这个开关让按钮退化成内容层，背景交给外层容器。
+@property (nonatomic, assign) BOOL flat;
+/// 右侧键位提示，如 @"⏎" / @"空格"；nil 表示不显示。画成独立的小灰键帽。
 @property (nonatomic, copy, nullable) NSString *keyHint;
 
 + (instancetype)pill:(NSString *)title
@@ -74,6 +80,10 @@ NSImage *Z7Symbol(NSString *name, CGFloat pointSize, NSFontWeight weight);
 /// Mini 底部那三个小圆钮（✕ / 图钉 / 放大）。`on` 用于图钉的按下态。
 @interface Z7CircleButton : NSButton
 @property (nonatomic, assign) BOOL on;
+/// YES 时画白色圆片底 + 细边（Mini 底部那三个动作钮）。
+/// 面包屑里的后退/上一级保持 NO——它们嵌在工具条里，再加一个白圆会变成
+/// 「条里一排按钮」，与 ArcZip 那种「路径旁边两个淡图标」完全不同。
+@property (nonatomic, assign) BOOL showsDisc;
 + (instancetype)circle:(NSString *)symbol;
 @end
 
@@ -95,14 +105,41 @@ NSImage *Z7Symbol(NSString *name, CGFloat pointSize, NSFontWeight weight);
 /// 被挤掉的应该是更上游的祖先。
 @interface Z7BreadcrumbBar : NSView
 
+/// YES 时整条画成一层圆角底（Mini 的工具条就是这种：一条浅色条里嵌着
+/// 后退 / 上一级 / 路径 / 视图切换），而不是只给路径文字加底色。
+@property (nonatomic, assign) BOOL showsToolbarBackground;
+/// YES 时隐藏前进按钮。Mini 里没有前进——它的导航只有「回上一层」和「后退」，
+/// 留一个永远灰着的前进箭头只会让人以为坏了。
+@property (nonatomic, assign) BOOL hidesForward;
+
 @property (nonatomic, copy, nullable) void (^onBack)(void);
 @property (nonatomic, copy, nullable) void (^onForward)(void);
 @property (nonatomic, copy, nullable) void (^onUp)(void);
 @property (nonatomic, copy, nullable) void (^onPick)(NSString *path);
 
+/// 右端附加控件（Mini 用它挂视图切换）。不参与面包屑的宽度竞争：
+/// 面包屑先按「附加控件以外」的宽度排版，剩余的才给路径片段。
+@property (nonatomic, strong, nullable) NSView *accessoryView;
+
 - (void)updateWithCrumbs:(NSArray<NSArray<NSString *> *> *)crumbs
                  canBack:(BOOL)canBack
               canForward:(BOOL)canForward;
+@end
+
+#pragma mark - 视图切换
+
+/// 图标视图切换（网格 / 列表）。选中段紫底白图标，未选中透明。
+///
+/// 为什么不用 NSSegmentedControl：它的 `NSSegmentStyleSeparated` 只能给出
+/// 系统蓝的选中态，而 ArcZip 这一处是紫色、且未选中段完全没有轮廓。
+/// 自绘三个矩形换来的是一处看起来「就该这样」的细节。
+@interface Z7IconSegmented : NSView
+
+@property (nonatomic, copy, nullable) NSArray<NSString *> *symbolNames;
+@property (nonatomic, assign) NSInteger selectedIndex;
+@property (nonatomic, assign) CGFloat segmentWidth;
+@property (nonatomic, copy, nullable) void (^onChange)(NSInteger index);
+
 @end
 
 #pragma mark - 详情面板

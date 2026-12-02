@@ -12,6 +12,51 @@
 #import "Z7Geometry.h"
 #import <QuickLookUI/QuickLookUI.h>
 
+#pragma mark - 归档图标
+
+/// 头部那个白色纸片图标：白纸 + 右上折角 + 格式缩写。
+///
+/// 为什么自绘而不用 SF Symbol：`doc.fill` 在浅色底上几乎看不见（白底白图），
+/// 而且 ZIP / 7Z / RAR 长得一模一样。头部图标是「我打开的是什么东西」的第一
+/// 眼信息，靠的就是纸片里那三个字母。
+static NSImage *Z7ArchiveDocImage(NSString *formatText, NSSize size)
+{
+    return [NSImage imageWithSize:size flipped:NO drawingHandler:^BOOL(NSRect r) {
+        const CGFloat w = NSWidth(r), h = NSHeight(r);
+        const CGFloat fold = 13.0;
+
+        NSBezierPath *paper = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(r, 1.0, 1.0)
+                                                             xRadius:6.0 yRadius:6.0];
+        [[NSColor whiteColor] setFill];
+        [paper fill];
+        [[[NSColor labelColor] colorWithAlphaComponent:0.12] setStroke];
+        paper.lineWidth = 1.0;
+        [paper stroke];
+
+        // 右上折角：一个比纸张略深的三角形，让「纸」有厚度。
+        NSBezierPath *foldPath = [NSBezierPath bezierPath];
+        [foldPath moveToPoint:NSMakePoint(w - 2.0 - fold, h - 2.0)];
+        [foldPath lineToPoint:NSMakePoint(w - 2.0, h - 2.0 - fold)];
+        [foldPath lineToPoint:NSMakePoint(w - 2.0 - fold, h - 2.0 - fold)];
+        [foldPath closePath];
+        [[[NSColor labelColor] colorWithAlphaComponent:0.09] setFill];
+        [foldPath fill];
+
+        if (formatText.length) {
+            NSMutableParagraphStyle *ps = [[NSMutableParagraphStyle alloc] init];
+            ps.alignment = NSTextAlignmentCenter;
+            NSDictionary *attrs = @{
+                NSFontAttributeName: [NSFont systemFontOfSize:10.0 weight:NSFontWeightBold],
+                NSForegroundColorAttributeName: [[NSColor labelColor] colorWithAlphaComponent:0.42],
+                NSParagraphStyleAttributeName: ps,
+            };
+            NSRect tr = NSMakeRect(0, h * 0.50, w, 14.0);
+            [formatText drawInRect:tr withAttributes:attrs];
+        }
+        return YES;
+    }];
+}
+
 #pragma mark - 列表项
 
 /// Mini 只需要「名字 / 大小 / 是不是目录 / 引擎索引」，不需要完整节点树。
@@ -43,20 +88,20 @@
 
 - (BOOL)isFlipped { return YES; }
 
+/// 选中与悬停都在这里画。
+///
+/// 为什么要走 drawBackgroundInRect 而不是只在 drawSelectionInRect 里画：
+/// 表格的 selectionHighlightStyle 设成 None 时（本项目就是这么设的，为的是
+/// 不要系统那条通栏方角蓝条），AppKit **不会调用** drawSelectionInRect:，
+/// 只调 drawBackgroundInRect:。反过来设成 Regular，系统又会先铺一层自己的
+/// emphasis 再把我们的圆角叠上去，看起来是两个底。
 - (void)drawBackgroundInRect:(NSRect)dirtyRect
 {
-    if (self.isSelected) return;      // 选中态由 drawSelectionInRect 画
-    if (!self.hovered) return;
-    [Z7RowHover() setFill];
-    [[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, 6, 1)
-                                     xRadius:6 yRadius:6] fill];
-}
-
-- (void)drawSelectionInRect:(NSRect)dirtyRect
-{
-    [Z7RowSelection() setFill];
-    [[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, 6, 1)
-                                     xRadius:6 yRadius:6] fill];
+    if (!self.isSelected && !self.hovered) return;
+    NSRect r = NSInsetRect(self.bounds, 8.0, 2.0);
+    NSBezierPath *p = [NSBezierPath bezierPathWithRoundedRect:r xRadius:8.0 yRadius:8.0];
+    [(self.isSelected ? Z7RowSelection() : Z7RowHover()) setFill];
+    [p fill];
 }
 
 - (void)updateTrackingAreas
@@ -80,7 +125,9 @@
 @property (nonatomic, strong) NSImageView *icon;
 @property (nonatomic, strong) NSTextField *nameLabel;
 @property (nonatomic, strong) NSTextField *sizeLabel;
+@property (nonatomic, strong) NSImageView *disclosure;   // 目录前的 ›
 - (void)applySelected:(BOOL)selected;
+- (void)applyDirectory:(BOOL)isDirectory;
 @end
 
 @implementation Z7MiniCellView {
@@ -90,17 +137,25 @@
 - (instancetype)initWithFrame:(NSRect)frame
 {
     if ((self = [super initWithFrame:frame])) {
+        // 目录前的 ›：ArcZip 的行首有这个三角，它承担「这一行点进去还有东西」
+        // 的提示。没有它，文件夹与文件只能靠图标区分，而图标在 20pt 下很难分辨。
+        _disclosure = [[NSImageView alloc] initWithFrame:NSZeroRect];
+        _disclosure.image = Z7Symbol(@"chevron.right", 9.5, NSFontWeightSemibold);
+        _disclosure.contentTintColor = [NSColor tertiaryLabelColor];
+        _disclosure.imageScaling = NSImageScaleProportionallyDown;
+        [self addSubview:_disclosure];
+
         _icon = [[NSImageView alloc] initWithFrame:NSZeroRect];
         _icon.imageScaling = NSImageScaleProportionallyDown;
         [self addSubview:_icon];
 
         _nameLabel = [NSTextField labelWithString:@""];
-        _nameLabel.font = [NSFont systemFontOfSize:12.5];
+        _nameLabel.font = [NSFont systemFontOfSize:13.0];
         _nameLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
         [self addSubview:_nameLabel];
 
         _sizeLabel = [NSTextField labelWithString:@""];
-        _sizeLabel.font = [NSFont systemFontOfSize:11];
+        _sizeLabel.font = [NSFont systemFontOfSize:11.5];
         _sizeLabel.alignment = NSTextAlignmentRight;
         _sizeLabel.textColor = [NSColor secondaryLabelColor];
         [self addSubview:_sizeLabel];
@@ -114,12 +169,18 @@
 {
     [super layout];
     const CGFloat h = NSHeight(self.bounds);
-    _icon.frame = NSMakeRect(14, floor((h - 17) / 2.0), 17, 17);
-    CGFloat sizeW = 78;
-    _sizeLabel.frame = NSMakeRect(NSWidth(self.bounds) - 14 - sizeW, floor((h - 15) / 2.0),
-                                  sizeW, 15);
-    _nameLabel.frame = NSMakeRect(39, floor((h - 17) / 2.0),
-                                  MAX(0, NSWidth(self.bounds) - 39 - 14 - sizeW - 8), 17);
+    _disclosure.frame = NSMakeRect(18, floor((h - 12) / 2.0), 12, 12);
+    _icon.frame = NSMakeRect(38, floor((h - 20) / 2.0), 20, 20);
+    const CGFloat sizeW = 86;
+    _sizeLabel.frame = NSMakeRect(NSWidth(self.bounds) - 16 - sizeW, floor((h - 16) / 2.0),
+                                  sizeW, 16);
+    _nameLabel.frame = NSMakeRect(66, floor((h - 18) / 2.0),
+                                  MAX(0, NSWidth(self.bounds) - 66 - 16 - sizeW - 8), 18);
+}
+
+- (void)applyDirectory:(BOOL)isDirectory
+{
+    _disclosure.hidden = !isDirectory;
 }
 
 - (void)applySelected:(BOOL)selected
@@ -129,7 +190,143 @@
     _nameLabel.textColor = fg;
     _sizeLabel.textColor = selected ? [[NSColor whiteColor] colorWithAlphaComponent:0.85]
                                     : [NSColor secondaryLabelColor];
+    _disclosure.contentTintColor = selected ? [[NSColor whiteColor] colorWithAlphaComponent:0.75]
+                                            : [NSColor tertiaryLabelColor];
     _icon.contentTintColor = selected ? [NSColor whiteColor] : self.icon.contentTintColor;
+}
+
+@end
+
+#pragma mark - 网格单元格
+
+/// 网格格子的底板：只负责画选中底与名称。
+///
+/// 为什么名称不用 NSTextField：label 在 NSCollectionViewItem 里被复用、被约束、
+/// 被 hugging 优先级反复拉扯，实测文字会莫名偏左十几点，而约束看起来完全正常。
+/// 一次 drawInRect 反而没有任何不确定性。
+@interface Z7MiniGridCellView : Z7FlippedView
+@property (nonatomic, copy) NSString *title;
+@property (nonatomic, assign) BOOL on;
+@end
+
+@implementation Z7MiniGridCellView
+
+- (BOOL)isOpaque { return NO; }
+
+- (void)setTitle:(NSString *)title
+{
+    _title = [title copy];
+    [self setNeedsDisplay:YES];
+}
+
+- (void)setOn:(BOOL)on
+{
+    _on = on;
+    [self setNeedsDisplay:YES];
+}
+
+- (void)drawRect:(NSRect)dirtyRect
+{
+    if (self.on) {
+        NSBezierPath *p = [NSBezierPath bezierPathWithRoundedRect:self.bounds
+                                                         xRadius:9.0 yRadius:9.0];
+        [Z7Accent() setFill];
+        [p fill];
+    }
+    if (!self.title.length) return;
+
+    NSMutableParagraphStyle *ps = [[NSMutableParagraphStyle alloc] init];
+    ps.alignment = NSTextAlignmentCenter;
+    ps.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    NSDictionary *attrs = @{
+        NSFontAttributeName: [NSFont systemFontOfSize:11.0],
+        NSForegroundColorAttributeName: self.on ? [NSColor whiteColor] : [NSColor labelColor],
+        NSParagraphStyleAttributeName: ps,
+    };
+    [self.title drawInRect:NSMakeRect(4.0, 59.0, NSWidth(self.bounds) - 8.0, 16.0)
+            withAttributes:attrs];
+}
+
+@end
+
+/// Mini 的网格模式：图标 + 一行名称，选中时圆角底。
+///
+/// 不复用工作区的 Z7IconItem：那个是 100×104 的固定 frame 布局，塞进 84×88 的
+/// 格子里图标会顶到文字上；而 Mini 只需要「大图标 + 一行字」，另写一个更直接。
+@interface Z7MiniGridItem : NSCollectionViewItem
+@property (nonatomic, strong) NSImageView *icon;
+@property (nonatomic, strong) Z7MiniGridCellView *cell;
+@end
+
+@implementation Z7MiniGridItem {
+    NSString *_captureTitle;
+}
+
+/// 显式建视图，不依赖 loadView 的调用时机。
+///
+/// NSCollectionViewItem 的 view 是懒加载的，而且 `registerClass:` 路径下
+/// loadView 什么时候被调用并不确定；实测它不会在我们配置数据之前跑，
+/// 于是子视图一直是 nil，赋值静默丢失、网格里只剩一个图标。
+/// 这里改成「第一次配置时自己建」，顺序完全可控。
+- (void)ensureView
+{
+    if (_cell) return;
+    Z7MiniGridCellView *v = [[Z7MiniGridCellView alloc] initWithFrame:NSMakeRect(0, 0, 92, 96)];
+    v.wantsLayer = NO;      // 底与文字都在 drawRect 里画，图层反而会盖住它
+
+    _icon = [[NSImageView alloc] initWithFrame:NSZeroRect];
+    _icon.imageScaling = NSImageScaleProportionallyDown;
+    _icon.translatesAutoresizingMaskIntoConstraints = NO;
+    [v addSubview:_icon];
+    [NSLayoutConstraint activateConstraints:@[
+        [_icon.centerXAnchor constraintEqualToAnchor:v.centerXAnchor],
+        [_icon.topAnchor constraintEqualToAnchor:v.topAnchor constant:10.0],
+        [_icon.widthAnchor constraintEqualToConstant:44.0],
+        [_icon.heightAnchor constraintEqualToConstant:44.0],
+    ]];
+
+    _cell = v;
+    self.view = v;
+}
+
+- (void)viewDidLayout
+{
+    [super viewDidLayout];
+    [self applyLayout];
+}
+
+/// 显式排版。不指望 viewDidLayout：collectionView 在某些路径上是先给 frame
+/// 再显示，中间不会再走一次控制器生命周期，结果就是图标按 0×0 的 bounds 摆好
+/// 就再没人管了。
+- (void)applyLayout
+{
+    [self ensureView];
+    _cell.on = self.isSelected;
+}
+
+
+
+- (void)setSelected:(BOOL)selected
+{
+    [super setSelected:selected];
+    [self refresh];
+}
+
+- (void)refresh
+{
+    [self ensureView];
+    // 选中底由 cell 自己画（drawRect），这里只把状态传下去。
+    _cell.on = self.isSelected;
+    _cell.title = _captureTitle ?: @"";
+}
+
+- (void)configureTitle:(NSString *)title image:(NSImage *)img selected:(BOOL)selected
+{
+    [self ensureView];
+    _cell.title = title ?: @"";
+    _captureTitle = [title copy];
+    _icon.image = img;
+    [self refresh];
 }
 
 @end
@@ -201,6 +398,7 @@
 #pragma mark - 控制器
 
 @interface Z7MiniController () <NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate,
+                                NSCollectionViewDataSource, NSCollectionViewDelegate,
                                 NSFilePromiseProviderDelegate,
                                 Z7HoverPreviewPresenting>
 
@@ -213,6 +411,11 @@
 @property (nonatomic, strong) NSTextField *subtitleLabel;
 @property (nonatomic, strong) NSView *badge;
 @property (nonatomic, strong) Z7BreadcrumbBar *crumbs;
+@property (nonatomic, strong) Z7IconSegmented *viewSwitch;
+@property (nonatomic, assign) NSInteger viewMode;          // 0 网格 / 1 列表
+@property (nonatomic, strong) NSScrollView *gridScroll;
+@property (nonatomic, strong) NSCollectionView *grid;
+@property (nonatomic, strong) Z7FloatingBar *footerBar;    // 底部白色胶囊（预览 | 全部解压）
 @property (nonatomic, strong) NSScrollView *scroll;
 @property (nonatomic, strong) NSTableView *table;
 @property (nonatomic, strong) NSView *footer;
@@ -248,11 +451,18 @@
 
 - (instancetype)initWithArchivePath:(NSString *)path
 {
+    // 宽度可拖：ArcZip 的 Mini 就是一个可以拉宽的小窗（它自己记住上次的尺寸）。
+    // 固定宽度在长文件名多的归档里几乎没法用——名字全被省略号截掉。
+    const CGFloat savedW = [[NSUserDefaults standardUserDefaults]
+                            doubleForKey:@"Z7MiniWidthValue"];
+    const CGFloat startW = (savedW >= 420.0 && savedW <= 1200.0) ? savedW : Z7MiniWidth;
+
     Z7MiniPanel *w = [[Z7MiniPanel alloc]
-        initWithContentRect:NSMakeRect(0, 0, Z7MiniWidth, 300)
-                  styleMask:NSWindowStyleMaskBorderless
+        initWithContentRect:NSMakeRect(0, 0, startW, 300)
+                  styleMask:(NSWindowStyleMaskBorderless | NSWindowStyleMaskResizable)
                     backing:NSBackingStoreBuffered
                       defer:NO];
+    w.contentMinSize = NSMakeSize(420, 180);
     w.opaque = NO;
     w.backgroundColor = [NSColor clearColor];
     w.hasShadow = YES;
@@ -268,6 +478,7 @@
     _backStack = [NSMutableArray array];
     _forwardStack = [NSMutableArray array];
     _browsePath = @"";
+    _viewMode = 1;                 // 默认列表：与视图切换控件初始选中段一致
     _engineLock = [[NSLock alloc] init];
     w.delegate = self;
 
@@ -287,6 +498,13 @@
     [_hover dismiss];
 }
 
+- (void)windowDidEndLiveResize:(NSNotification *)note
+{
+    // 只在用户拖完时写盘：拖动过程中每帧保存会把 defaults 写爆。
+    [[NSUserDefaults standardUserDefaults] setDouble:NSWidth(self.window.frame)
+                                              forKey:@"Z7MiniWidthValue"];
+}
+
 - (void)buildInterface
 {
     // 背景材质：浮层的通透感来自 vibrancy，而不是把背景涂成半透明色
@@ -296,7 +514,7 @@
     bg.blendingMode = NSVisualEffectBlendingModeBehindWindow;
     bg.state = NSVisualEffectStateActive;
     bg.wantsLayer = YES;
-    bg.layer.cornerRadius = 14.0;
+    bg.layer.cornerRadius = 20.0;
     bg.layer.masksToBounds = YES;
     self.window.contentView = bg;
 
@@ -312,29 +530,40 @@
     [_root addSubview:_header];
 
     _archiveIcon = [[NSImageView alloc] initWithFrame:NSZeroRect];
-    _archiveIcon.image = Z7Symbol(@"archivebox.fill", 26, NSFontWeightRegular);
-    _archiveIcon.contentTintColor = [NSColor secondaryLabelColor];
+    _archiveIcon.image = Z7ArchiveDocImage(@"ZIP", NSMakeSize(38, 44));
+    _archiveIcon.imageScaling = NSImageScaleProportionallyUpOrDown;
     [_header addSubview:_archiveIcon];
 
     _titleLabel = [NSTextField labelWithString:@""];
-    _titleLabel.font = [NSFont systemFontOfSize:14 weight:NSFontWeightSemibold];
+    _titleLabel.font = [NSFont systemFontOfSize:17 weight:NSFontWeightSemibold];
     _titleLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
     [_header addSubview:_titleLabel];
 
     _subtitleLabel = [NSTextField labelWithString:@"正在读取…"];
-    _subtitleLabel.font = [NSFont systemFontOfSize:10.5];
+    _subtitleLabel.font = [NSFont systemFontOfSize:11.5];
     _subtitleLabel.textColor = [NSColor secondaryLabelColor];
     [_header addSubview:_subtitleLabel];
 
     _badge = [self buildBadge];
     [_header addSubview:_badge];
 
-    // 面包屑
+    // 工具条：整条圆角底 + 后退 / 上一级 + 路径 + 右端视图切换。
+    // 前进按钮在小窗里没有——它的导航只有「回上一层」和「后退」，
+    // 留一个永远灰着的前进箭头只会让人以为坏了（ArcZip 同样不显示它）。
     _crumbs = [[Z7BreadcrumbBar alloc] initWithFrame:NSZeroRect];
+    _crumbs.showsToolbarBackground = YES;
+    _crumbs.hidesForward = YES;
     _crumbs.onBack = ^{ [weakSelf goBack]; };
     _crumbs.onForward = ^{ [weakSelf goForward]; };
     _crumbs.onUp = ^{ [weakSelf goUp]; };
     _crumbs.onPick = ^(NSString *p) { [weakSelf enterDirectory:p]; };
+
+    _viewSwitch = [[Z7IconSegmented alloc] initWithFrame:NSZeroRect];
+    _viewSwitch.symbolNames = @[@"square.grid.2x2", @"list.bullet"];
+    _viewSwitch.selectedIndex = 1;
+    _viewSwitch.toolTip = @"网格 / 列表";
+    _viewSwitch.onChange = ^(NSInteger idx) { [weakSelf switchViewMode:idx]; };
+    _crumbs.accessoryView = _viewSwitch;
     [_root addSubview:_crumbs];
 
     // 列表
@@ -343,6 +572,8 @@
     _table.rowHeight = Z7MiniRowHeight;
     _table.intercellSpacing = NSMakeSize(0, 0);
     _table.backgroundColor = [NSColor clearColor];
+    // None + 在 rowView 的 drawBackgroundInRect: 里自绘（见 Z7MiniRowView 的说明）。
+    // 用 Regular 会让系统先铺一条通栏方角蓝条，与浮层的圆角完全冲突。
     _table.selectionHighlightStyle = NSTableViewSelectionHighlightStyleNone;
     _table.style = NSTableViewStylePlain;
     _table.allowsEmptySelection = YES;
@@ -364,6 +595,35 @@
     _scroll.documentView = _table;
     [_root addSubview:_scroll];
 
+    // 网格模式：与列表共用同一份 _items，切换视图不重新读归档。
+    NSCollectionViewFlowLayout *gridLayout = [[NSCollectionViewFlowLayout alloc] init];
+    gridLayout.itemSize = NSMakeSize(92, 96);
+    gridLayout.minimumInteritemSpacing = 4;
+    gridLayout.minimumLineSpacing = 8;
+    gridLayout.sectionInset = NSEdgeInsetsMake(12, 12, 12, 12);
+
+    _grid = [[NSCollectionView alloc] initWithFrame:NSZeroRect];
+    _grid.collectionViewLayout = gridLayout;
+    _grid.dataSource = self;
+    _grid.delegate = self;
+    _grid.selectable = YES;
+    _grid.allowsMultipleSelection = YES;
+    _grid.backgroundColors = @[[NSColor clearColor]];
+    [_grid registerClass:[Z7MiniGridItem class] forItemWithIdentifier:@"gi"];
+
+    _gridScroll = [[NSScrollView alloc] initWithFrame:NSZeroRect];
+    _gridScroll.drawsBackground = NO;
+    _gridScroll.hasVerticalScroller = YES;
+    _gridScroll.autohidesScrollers = YES;
+    _gridScroll.documentView = _grid;
+    _gridScroll.hidden = YES;
+    [_root addSubview:_gridScroll];
+
+    NSClickGestureRecognizer *gridDouble =
+        [[NSClickGestureRecognizer alloc] initWithTarget:self action:@selector(gridDoubleClick:)];
+    gridDouble.numberOfClicksRequired = 2;
+    [_grid addGestureRecognizer:gridDouble];
+
     // 底部
     _footer = [[Z7FlippedView alloc] initWithFrame:NSZeroRect];
     [_root addSubview:_footer];
@@ -371,16 +631,19 @@
     _closeBtn = [Z7CircleButton circle:@"xmark"];
     _closeBtn.target = self; _closeBtn.action = @selector(doClose:);
     _closeBtn.toolTip = @"关闭";
+    _closeBtn.showsDisc = YES;
     [_footer addSubview:_closeBtn];
 
     _pinBtn = [Z7CircleButton circle:@"pin"];
     _pinBtn.target = self; _pinBtn.action = @selector(togglePin:);
     _pinBtn.toolTip = @"置顶";
+    _pinBtn.showsDisc = YES;
     [_footer addSubview:_pinBtn];
 
     _expandBtn = [Z7CircleButton circle:@"arrow.up.left.and.arrow.down.right"];
     _expandBtn.target = self; _expandBtn.action = @selector(doExpand:);
     _expandBtn.toolTip = @"打开完整工作区";
+    _expandBtn.showsDisc = YES;
     [_footer addSubview:_expandBtn];
 
     _flowBtn = [Z7PillButton pill:@"解压" symbol:@"bolt.fill" key:nil];
@@ -390,12 +653,26 @@
     [_footer addSubview:_flowBtn];
 
     _previewBtn = [Z7PillButton pill:@"预览" symbol:@"eye" key:@"空格"];
+    _previewBtn.flat = YES;
     _previewBtn.target = self; _previewBtn.action = @selector(doPreview:);
-    [_footer addSubview:_previewBtn];
 
     _extractAllBtn = [Z7PillButton pill:@"全部解压" symbol:@"arrow.down.to.line" key:@"⏎"];
+    _extractAllBtn.flat = YES;
     _extractAllBtn.target = self; _extractAllBtn.action = @selector(doExtractAll:);
-    [_footer addSubview:_extractAllBtn];
+
+    // 两段并进一个白色胶囊条：ArcZip 的底部右侧是「一个条、两段内容」，
+    // 不是两个相邻的按钮。中间那条竖线就是分隔符。
+    _footerBar = [[Z7FloatingBar alloc] initWithFrame:NSZeroRect];
+    [_footerBar.stack addArrangedSubview:_previewBtn];
+    NSView *sep = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 1, 16)];
+    sep.wantsLayer = YES;
+    sep.layer.backgroundColor = Z7LineColor().CGColor;
+    sep.translatesAutoresizingMaskIntoConstraints = NO;
+    [sep.widthAnchor constraintEqualToConstant:1].active = YES;
+    [sep.heightAnchor constraintEqualToConstant:16].active = YES;
+    [_footerBar.stack addArrangedSubview:sep];
+    [_footerBar.stack addArrangedSubview:_extractAllBtn];
+    [_footer addSubview:_footerBar];
 
     _toast = [NSTextField labelWithString:@""];
     _toast.font = [NSFont systemFontOfSize:11];
@@ -497,7 +774,7 @@
                 NSString *msg = err.localizedDescription ?: @"无法打开归档";
                 me->_subtitleLabel.stringValue = msg;
                 me->_items = @[];
-                [me->_table reloadData];
+                [me reloadListViews];
                 [me resizeToFitContent];
                 // 需要密码：先试钥匙串，再问用户，最多两次——不要无限弹窗。
                 BOOL needsPW = [msg containsString:@"需要正确密码"] || [msg containsString:@"密码错误"];
@@ -625,10 +902,11 @@
     }
     _browsePath = [target copy];
     _items = _children[target] ?: @[];
-    [_table reloadData];
+    [self reloadListViews];
     [_table deselectAll:nil];
     [self updateChrome];
     [self resizeToFitContent];
+
     if (_items.count) [_table scrollRowToVisible:0];
 }
 
@@ -640,7 +918,7 @@
     [_forwardStack addObject:_browsePath];
     _browsePath = [p copy];
     _items = _children[p] ?: @[];
-    [_table reloadData];
+    [self reloadListViews];
     [self updateChrome];
     [self resizeToFitContent];
 }
@@ -653,7 +931,7 @@
     [_backStack addObject:_browsePath];
     _browsePath = [p copy];
     _items = _children[p] ?: @[];
-    [_table reloadData];
+    [self reloadListViews];
     [self updateChrome];
     [self resizeToFitContent];
 }
@@ -687,7 +965,10 @@
     }
     _extractAllBtn.enabled = _items.count > 0;
     _previewBtn.enabled = _items.count > 0;
-    _archiveIcon.contentTintColor = [NSColor secondaryLabelColor];
+    // Flow 胶囊的显隐会改变底部右侧的排布（它插在白胶囊左边），必须立即重排。
+    // 少了这一步的症状是：选中一行后按钮确实「显示」了，但 frame 还是 0，
+    // 屏幕上什么也看不到——用户会以为 Flow 根本没做。
+    [self layoutMini];
 }
 
 - (Z7MiniItem *)selectedItem
@@ -723,9 +1004,22 @@
 - (void)resizeToFitContent
 {
     NSWindow *w = self.window;
-    NSUInteger rows = MAX((NSUInteger)1, MIN(_items.count, (NSUInteger)9));
-    CGFloat listH = rows * Z7MiniRowHeight;
-    CGFloat h = Z7MiniHeaderHeight + Z7MiniCrumbHeight + listH + Z7MiniFooterHeight + 6;
+    CGFloat listH = 0;
+    if (_viewMode == 0) {
+        // 网格：按可用宽度算列数，再算需要几行。用列表的行高估网格会算出一半的
+        // 高度，格子被压扁、名称直接被裁掉（实测就是这个现象）。
+        const CGFloat cellW = 92.0 + 4.0;
+        NSInteger cols = MAX(1, (NSInteger)((Z7MiniWidth - 24.0) / cellW));
+        NSInteger rows = (NSInteger)ceil((double)MAX((NSInteger)1, (NSInteger)_items.count)
+                                         / (double)cols);
+        listH = 12.0 + rows * (96.0 + 8.0);
+    } else {
+        NSUInteger rows = MAX((NSUInteger)1, MIN(_items.count, (NSUInteger)9));
+        listH = rows * Z7MiniRowHeight;
+    }
+    // -8：工具条与列表之间是叠着排的（见 layoutMini 的 listTop），这里要一致，
+    // 否则窗口比内容高 8pt，底部会留一条空白。
+    CGFloat h = Z7MiniHeaderHeight + Z7MiniCrumbHeight - 8 + listH + Z7MiniFooterHeight + 4;
     NSRect f = w.frame;
     if (fabs(NSHeight(f) - h) < 0.5) return;
     f.origin.y += NSHeight(f) - h;
@@ -738,32 +1032,53 @@
     const CGFloat W = NSWidth(_root.bounds);
     const CGFloat H = NSHeight(_root.bounds);
 
+    // 头部：图标 38×44（纸片比例略高），标题 17pt，副标题 11.5pt。
     _header.frame = NSMakeRect(0, 0, W, Z7MiniHeaderHeight);
-    _archiveIcon.frame = NSMakeRect(16, 16, 26, 26);
-    _titleLabel.frame = NSMakeRect(52, 13, MAX(0, W - 52 - 100), 18);
-    _subtitleLabel.frame = NSMakeRect(52, 32, MAX(0, W - 52 - 100), 14);
-    _badge.frame = NSMakeRect(W - 16 - 72, 16, 72, 26);
+    _archiveIcon.frame = NSMakeRect(20, 26, 38, 44);
+    _titleLabel.frame = NSMakeRect(72, 28, MAX(0, W - 72 - 112), 22);
+    _subtitleLabel.frame = NSMakeRect(72, 52, MAX(0, W - 72 - 112), 16);
+    _badge.frame = NSMakeRect(W - 18 - 84, 30, 84, 30);
 
-    _crumbs.frame = NSMakeRect(12, Z7MiniHeaderHeight, W - 24, Z7MiniCrumbHeight);
+    // 工具条：整条圆角底，左右各留 12。
+    _crumbs.frame = NSMakeRect(12, Z7MiniHeaderHeight - 6, W - 24, Z7MiniCrumbHeight);
 
-    const CGFloat listTop = Z7MiniHeaderHeight + Z7MiniCrumbHeight;
+    const CGFloat listTop = Z7MiniHeaderHeight + Z7MiniCrumbHeight - 8;
     const CGFloat listH = MAX(0, H - listTop - Z7MiniFooterHeight - 4);
-    _scroll.frame = NSMakeRect(0, listTop, W, listH);
+    const NSRect content = NSMakeRect(0, listTop, W, listH);
+    _scroll.frame = content;
+    _gridScroll.frame = content;
     _table.frame = NSMakeRect(0, 0, W, MAX(listH, _items.count * Z7MiniRowHeight));
+    const CGFloat oldGridW = NSWidth(_grid.frame);
+    _grid.frame = NSMakeRect(0, 0, NSWidth(content), MAX(listH, _grid.frame.size.height));
+    // 宽度变了必须让 flow layout 重算：collectionView 在宽度 0 时首次布局会把
+    // 格子压到最小宽度，之后即使 frame 变宽，旧的栏位宽度也不会自动更新——
+    // 表现就是网格整体偏左、右边留一大片空白。
+    if (fabs(oldGridW - NSWidth(content)) > 0.5) {
+        [_grid.collectionViewLayout invalidateLayout];
+    }
+
 
     _footer.frame = NSMakeRect(0, H - Z7MiniFooterHeight, W, Z7MiniFooterHeight);
-    const CGFloat fy = floor((Z7MiniFooterHeight - 26) / 2.0) + 4;
-    _closeBtn.frame = NSMakeRect(14, fy, 26, 26);
-    _pinBtn.frame = NSMakeRect(44, fy, 26, 26);
-    _expandBtn.frame = NSMakeRect(74, fy, 26, 26);
+    const CGFloat bs = 34.0;
+    const CGFloat fy = floor((Z7MiniFooterHeight - bs) / 2.0) - 2.0;
+    _closeBtn.frame = NSMakeRect(16, fy, bs, bs);
+    _pinBtn.frame = NSMakeRect(16 + bs + 8, fy, bs, bs);
+    _expandBtn.frame = NSMakeRect(16 + (bs + 8) * 2, fy, bs, bs);
 
-    CGFloat x = W - 14;
-    for (Z7PillButton *b in @[_extractAllBtn, _previewBtn, _flowBtn]) {
-        if (b.hidden) continue;
-        NSSize s = b.intrinsicContentSize;
-        x -= s.width;
-        b.frame = NSMakeRect(x, floor((Z7MiniFooterHeight - 28) / 2.0) + 2, s.width, 28);
-        x -= 8;
+    // 右下：白胶囊贴右边缘，Flow 紫胶囊紧挨在它左边。
+    [_footerBar sizeToFitContent];
+    NSSize barSize = _footerBar.frame.size;
+    CGFloat right = W - 16;
+    _footerBar.frame = NSMakeRect(right - barSize.width,
+                                  floor((Z7MiniFooterHeight - barSize.height) / 2.0) - 2.0,
+                                  barSize.width, barSize.height);
+    right -= barSize.width + 8;
+
+    if (!_flowBtn.hidden) {
+        NSSize fs = _flowBtn.intrinsicContentSize;
+        _flowBtn.frame = NSMakeRect(right - fs.width,
+                                    floor((Z7MiniFooterHeight - fs.height) / 2.0) - 2.0,
+                                    fs.width, fs.height);
     }
 
     if (_toast.stringValue.length) {
@@ -807,6 +1122,100 @@
     });
 }
 
+#pragma mark 视图切换
+
+/// 两个视图必须一起刷新：只刷列表的话，切到网格会看到上一次的内容。
+- (void)reloadListViews
+{
+    [_table reloadData];
+    [_grid reloadData];
+    // 网格的 frame 高度要显式给：NSScrollView 只按 documentView 的 frame 判断
+    // 可滚动范围，collectionView 自己算出的内容高度不会自动传上去，
+    // 结果就是滚轮滚不动、后面的行永远看不到。
+    CGFloat contentH = _grid.collectionViewLayout.collectionViewContentSize.height;
+    CGFloat h = MAX(NSHeight(_gridScroll.contentView.bounds), contentH);
+    _grid.frame = NSMakeRect(0, 0, NSWidth(_gridScroll.contentView.bounds), h);
+}
+
+- (void)switchViewMode:(NSInteger)mode
+{
+    if (mode == _viewMode) return;
+    _viewMode = mode;
+    _scroll.hidden = (mode != 1);
+    _gridScroll.hidden = (mode != 0);
+    if (mode == 0) [_grid reloadData];
+    // 必须重新算高度：网格每格 96pt，按列表的 44pt 算出来的窗口装不下一行，
+    // 格子会被压扁到只剩图标、名称直接看不见。
+    [self resizeToFitContent];
+    [self layoutMini];
+}
+
+/// 网格的选中同步回列表：`selectedItems` 只认表格的选中行，两个视图各存一份
+/// 就会出现「在网格里选了、切回列表高亮在别的行」。
+- (void)syncSelectionFromGrid
+{
+    NSMutableIndexSet *set = [NSMutableIndexSet indexSet];
+    for (NSIndexPath *ip in _grid.selectionIndexPaths) {
+        if (ip.item < (NSInteger)_items.count) [set addIndex:(NSUInteger)ip.item];
+    }
+    [_table selectRowIndexes:set byExtendingSelection:NO];
+}
+
+- (void)gridDoubleClick:(NSClickGestureRecognizer *)gr
+{
+    NSPoint p = [gr locationInView:_grid];
+    NSIndexPath *ip = [_grid indexPathForItemAtPoint:p];
+    if (!ip || ip.item >= (NSInteger)_items.count) return;
+    [_grid selectItemsAtIndexPaths:[NSSet setWithObject:ip]
+                    scrollPosition:NSCollectionViewScrollPositionNone];
+    [self syncSelectionFromGrid];
+    Z7MiniItem *n = _items[(NSUInteger)ip.item];
+    if (n.isDirectory) [self enterDirectory:n.path];
+    else [self doPreview:nil];
+}
+
+#pragma mark 网格数据源
+
+- (NSInteger)collectionView:(NSCollectionView *)cv numberOfItemsInSection:(NSInteger)section
+{
+    return (NSInteger)_items.count;
+}
+
+- (NSCollectionViewItem *)collectionView:(NSCollectionView *)cv
+        itemForRepresentedObjectAtIndexPath:(NSIndexPath *)ip
+{
+    Z7MiniGridItem *item = (Z7MiniGridItem *)[cv makeItemWithIdentifier:@"gi" forIndexPath:ip];
+    if (![item isKindOfClass:[Z7MiniGridItem class]]) return item;
+    if (ip.item >= (NSInteger)_items.count) return item;
+    Z7MiniItem *n = _items[(NSUInteger)ip.item];
+    [item configureTitle:n.name image:[self iconForItem:n] selected:NO];
+    item.icon.contentTintColor = [self tintForItem:n];
+    item.selected = [cv.selectionIndexPaths containsObject:ip];
+    [item applyLayout];
+    return item;
+}
+
+- (void)collectionView:(NSCollectionView *)cv
+        willDisplayItem:(NSCollectionViewItem *)item
+        forRepresentedObjectAtIndexPath:(NSIndexPath *)ip
+{
+    if ([item isKindOfClass:[Z7MiniGridItem class]]) [(Z7MiniGridItem *)item applyLayout];
+}
+
+- (void)collectionView:(NSCollectionView *)cv
+   didSelectItemsAtIndexPaths:(NSSet<NSIndexPath *> *)paths
+{
+    [self syncSelectionFromGrid];
+    [self updateChrome];
+}
+
+- (void)collectionView:(NSCollectionView *)cv
+ didDeselectItemsAtIndexPaths:(NSSet<NSIndexPath *> *)paths
+{
+    [self syncSelectionFromGrid];
+    [self updateChrome];
+}
+
 #pragma mark 表格数据源
 
 - (NSInteger)numberOfRowsInTableView:(NSTableView *)tv
@@ -826,9 +1235,13 @@
         cell.identifier = @"cell";
     }
     cell.nameLabel.stringValue = it.name ?: @"";
-    cell.sizeLabel.stringValue = (it.hasSize && !it.isDirectory) ? Z7FormatBytes(it.size) : @"";
+    // 目录显示「—」而不是留空：ArcZip 的写法。留空时那一列看起来像「大小未知
+    // 或还没读出来」，而「—」明确表示「目录没有大小这个概念」。
+    cell.sizeLabel.stringValue = it.isDirectory ? @"—"
+                                                : (it.hasSize ? Z7FormatBytes(it.size) : @"");
     cell.icon.image = [self iconForItem:it];
     cell.icon.contentTintColor = [self tintForItem:it];
+    [cell applyDirectory:it.isDirectory];
     [cell applySelected:[tv.selectedRowIndexes containsIndex:(NSUInteger)row]];
     return cell;
 }

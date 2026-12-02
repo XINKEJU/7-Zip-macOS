@@ -2,11 +2,15 @@
 
 #import "Z7Theme.h"
 
-const CGFloat Z7MiniWidth        = 440.0;
-const CGFloat Z7MiniRowHeight    = 38.0;
-const CGFloat Z7MiniHeaderHeight = 58.0;
-const CGFloat Z7MiniCrumbHeight  = 34.0;
-const CGFloat Z7MiniFooterHeight = 54.0;
+// 尺寸对齐 ArcZip Mini 的实测值（截图像素，Retina 2x 折算后）：
+//   头部 96（图标 50×56，上留 22）；工具条 52；行 44；底部 64。
+// 早期版本是 58/34/38/54——每一项都小一号，叠起来就显得「挤」，
+// 而单看某一行又说不清差在哪。
+const CGFloat Z7MiniWidth        = 460.0;
+const CGFloat Z7MiniRowHeight    = 44.0;
+const CGFloat Z7MiniHeaderHeight = 96.0;
+const CGFloat Z7MiniCrumbHeight  = 52.0;
+const CGFloat Z7MiniFooterHeight = 64.0;
 const CGFloat Z7DetailPaneWidth  = 208.0;
 const CGFloat Z7IconCellSize     = 96.0;
 
@@ -80,9 +84,9 @@ NSColor *Z7RowSelection(void)
     static NSColor *c;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        c = Z7Dynamic(@"Z7RowSelection",
-                      [NSColor colorWithSRGBRed:0.36 green:0.42 blue:0.95 alpha:0.92],
-                      [NSColor colorWithSRGBRed:0.44 green:0.50 blue:1.00 alpha:0.92]);
+        // 跟随系统强调色，而不是写死品牌紫：ArcZip 的列表选中也是系统强调色，
+        // 用户把「强调色」设成绿色时，选中行就该是绿的——写死会让整机风格断开。
+        c = [NSColor selectedContentBackgroundColor];
     });
     return c;
 }
@@ -162,6 +166,34 @@ NSArray<NSArray<NSString *> *> *Z7CrumbsForPath(NSString *archiveName, NSString 
 
 #pragma mark - 胶囊按钮
 
+/// 键位提示的小键帽（灰底圆角小块，里面是 ⏎ / 空格）。
+///
+/// 为什么画成图：attributed string 只能给文字加**方角**背景，而键帽的辨识度
+/// 恰恰来自圆角——方角的「空格」看上去像正文里的一个灰底词，不像按键。
+static NSImage *Z7KeyCapImage(NSString *text, BOOL onTint)
+{
+    NSFont *font = [NSFont systemFontOfSize:10.0 weight:NSFontWeightMedium];
+    NSSize ts = [text sizeWithAttributes:@{NSFontAttributeName: font}];
+    const CGFloat padX = 5.0;
+    NSSize size = NSMakeSize(ceil(ts.width) + padX * 2.0, 15.0);
+
+    return [NSImage imageWithSize:size flipped:NO drawingHandler:^BOOL(NSRect r) {
+        NSBezierPath *bg = [NSBezierPath bezierPathWithRoundedRect:r xRadius:4.0 yRadius:4.0];
+        // 紫底上键帽要更亮一档，否则在白字旁边看不出来。
+        NSColor *fill = onTint ? [[NSColor whiteColor] colorWithAlphaComponent:0.22]
+                               : [[NSColor labelColor] colorWithAlphaComponent:0.085];
+        [fill setFill];
+        [bg fill];
+
+        NSColor *fg = onTint ? [NSColor whiteColor] : [NSColor secondaryLabelColor];
+        NSDictionary *attrs = @{NSFontAttributeName: font,
+                                NSForegroundColorAttributeName: fg};
+        [text drawAtPoint:NSMakePoint(padX, floor((NSHeight(r) - ts.height) / 2.0))
+           withAttributes:attrs];
+        return YES;
+    }];
+}
+
 @implementation Z7PillButton {
     NSTrackingArea *_area;
     BOOL _hover;
@@ -214,12 +246,12 @@ NSArray<NSArray<NSString *> *> *Z7CrumbsForPath(NSString *archiveName, NSString 
         [s appendAttributedString:[[NSAttributedString alloc] initWithString:@"  " attributes:@{
             NSFontAttributeName: [NSFont systemFontOfSize:11],
         }]];
-        NSColor *hint = self.tinted ? [[NSColor whiteColor] colorWithAlphaComponent:0.72]
-                                    : [NSColor secondaryLabelColor];
-        [s appendAttributedString:[[NSAttributedString alloc] initWithString:self.keyHint attributes:@{
-            NSFontAttributeName: [NSFont systemFontOfSize:10.5 weight:NSFontWeightRegular],
-            NSForegroundColorAttributeName: hint,
-        }]];
+        NSImage *cap = Z7KeyCapImage(self.keyHint, self.tinted);
+        NSTextAttachment *att = [[NSTextAttachment alloc] init];
+        att.image = cap;
+        // 键帽比文字高，需要往下压一点才能与基线对齐；不调会「浮」在半空。
+        [att setBounds:NSMakeRect(0, -2.0, cap.size.width, cap.size.height)];
+        [s appendAttributedString:[NSAttributedString attributedStringWithAttachment:att]];
     }
     self.attributedTitle = s;
 
@@ -236,6 +268,15 @@ NSArray<NSArray<NSString *> *> *Z7CrumbsForPath(NSString *archiveName, NSString 
 - (void)updateColors
 {
     if (!self.wantsLayer) return;
+    if (self.flat) {
+        // 扁平模式：底由外层容器画，这里只在悬停时给一层几乎看不见的反馈。
+        NSColor *hover = [[NSColor labelColor] colorWithAlphaComponent:0.055];
+        self.layer.backgroundColor = (_hover && self.enabled) ? hover.CGColor
+                                                             : [NSColor clearColor].CGColor;
+        self.layer.borderWidth = 0;
+        self.contentTintColor = [NSColor secondaryLabelColor];
+        return;
+    }
     if (self.tinted) {
         self.layer.backgroundColor = Z7Accent().CGColor;
         self.layer.borderWidth = 0;
@@ -252,13 +293,23 @@ NSArray<NSArray<NSString *> *> *Z7CrumbsForPath(NSString *archiveName, NSString 
     }
 }
 
+- (void)setFlat:(BOOL)flat
+{
+    _flat = flat;
+    self.layer.cornerRadius = flat ? 8.0 : 14.0;
+    [self updateColors];
+    [self invalidateIntrinsicContentSize];
+}
+
 - (NSSize)intrinsicContentSize
 {
     // 不能直接用 super 的尺寸：bordered = NO 时 NSButton 给出的宽度只按 title 估，
     // 带上图标与键位提示后会把「空格」这类提示挤掉半个字（实测就是被裁掉）。
     CGFloat w = ceil(self.attributedTitle.size.width);
     if (self.image) w += ceil(self.image.size.width) + 6.0;
-    return NSMakeSize(w + 24.0, 28.0);
+    // 扁平按钮并排放在同一个胶囊条里，左右留白要小一些，否则两段之间出现
+    // 一条比胶囊本身还宽的缝。
+    return NSMakeSize(w + (self.flat ? 16.0 : 24.0), self.flat ? 26.0 : 28.0);
 }
 
 - (void)updateTrackingAreas
@@ -306,21 +357,41 @@ NSArray<NSArray<NSString *> *> *Z7CrumbsForPath(NSString *archiveName, NSString 
 }
 
 - (BOOL)isFlipped { return YES; }
-- (NSSize)intrinsicContentSize { return NSMakeSize(26, 26); }
+// 34 而不是 26：ArcZip Mini 底部那三个圆钮的直径约 34pt，26 会让它们看起来
+// 像「缩在角落的小图标」，与右侧 34pt 高的胶囊条不成比例。
+- (NSSize)intrinsicContentSize { return NSMakeSize(34, 34); }
 
 - (BOOL)isOpaque { return NO; }
 
 - (void)drawRect:(NSRect)dirtyRect
 {
-    // 直接画背景：这个尺寸的圆钮用图层反而不如一次 fill 便宜，而且
-    // 图层圆角在窗口缩放时会出现「先方后圆」的一帧。
-    NSColor *bg = nil;
-    if (self.on) bg = [Z7Accent() colorWithAlphaComponent:0.16];
-    else if (_hover) bg = Z7RowHover();
-    if (bg) {
-        [bg setFill];
-        [[NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:13 yRadius:13] fill];
+    // 白色圆片 + 细边：ArcZip 底部那三个钮是「浮在毛玻璃上的圆按钮」，
+    // 只画图标会让它们看起来像三个悬空的符号，按不按得动都不确定。
+    // 颜色用 windowBackgroundColor 而不是 whiteColor——深色模式下白圆片会刺眼。
+    const CGFloat r = MIN(NSWidth(self.bounds), NSHeight(self.bounds)) / 2.0;
+    NSBezierPath *circle = [NSBezierPath bezierPathWithRoundedRect:self.bounds
+                                                          xRadius:r yRadius:r];
+
+    if (self.showsDisc || self.on || _hover) {
+        NSColor *fill = nil;
+        if (self.on) {
+            fill = [Z7Accent() colorWithAlphaComponent:0.16];
+        } else if (_hover && !self.showsDisc) {
+            fill = Z7RowHover();
+        } else {
+            fill = [NSColor windowBackgroundColor];
+        }
+        [fill setFill];
+        [circle fill];
+
+        if (!self.on) {
+            NSColor *edge = [NSColor labelColor];
+            [[edge colorWithAlphaComponent:0.10] setStroke];
+            circle.lineWidth = 0.5;
+            [circle stroke];
+        }
     }
+
     [super drawRect:dirtyRect];
 }
 
@@ -356,7 +427,7 @@ NSArray<NSArray<NSString *> *> *Z7CrumbsForPath(NSString *archiveName, NSString 
 {
     if ((self = [super initWithFrame:frame])) {
         self.wantsLayer = YES;
-        self.layer.cornerRadius = 22.0;
+        self.layer.cornerRadius = 17.0;
         self.layer.backgroundColor = [NSColor.windowBackgroundColor colorWithAlphaComponent:0.86].CGColor;
         self.layer.borderWidth = 0.5;
         self.layer.borderColor = Z7LineColor().CGColor;
@@ -368,8 +439,10 @@ NSArray<NSArray<NSString *> *> *Z7CrumbsForPath(NSString *archiveName, NSString 
         _stack = [[NSStackView alloc] initWithFrame:NSZeroRect];
         _stack.orientation = NSUserInterfaceLayoutOrientationHorizontal;
         _stack.alignment = NSLayoutAttributeCenterY;
-        _stack.spacing = 8;
-        _stack.edgeInsets = NSEdgeInsetsMake(7, 9, 7, 9);
+        // 间距 0：Mini 底部这个胶囊里是「预览 | 全部解压」两段，中间用一条
+        // 细分隔线而不是空白隔开。留 8pt 会让它看起来像两个挨着的按钮。
+        _stack.spacing = 0;
+        _stack.edgeInsets = NSEdgeInsetsMake(3, 5, 3, 5);
         _stack.translatesAutoresizingMaskIntoConstraints = NO;
         [self addSubview:_stack];
         [NSLayoutConstraint activateConstraints:@[
@@ -383,6 +456,14 @@ NSArray<NSArray<NSString *> *> *Z7CrumbsForPath(NSString *archiveName, NSString 
 }
 
 - (BOOL)isFlipped { return YES; }
+
+- (void)layout
+{
+    [super layout];
+    // 胶囊的圆角必须等于高度的一半；写死 17 在内容变高（多一行键位提示）时
+    // 会变成圆角矩形，一眼就能看出「不是胶囊」。
+    self.layer.cornerRadius = NSHeight(self.bounds) / 2.0;
+}
 
 - (void)sizeToFitContent
 {
@@ -401,6 +482,7 @@ NSArray<NSArray<NSString *> *> *Z7CrumbsForPath(NSString *archiveName, NSString 
     NSView *_crumbBox;          // 右侧浅底长条
     NSMutableArray<NSButton *> *_chips;
     NSMutableArray<NSValue *> *_sepPoints;
+    NSRect _barRect;            // 工具条模式下整条的矩形（drawRect: 用）
 }
 
 - (instancetype)initWithFrame:(NSRect)frame
@@ -432,6 +514,32 @@ NSArray<NSArray<NSString *> *> *Z7CrumbsForPath(NSString *archiveName, NSString 
 - (void)doForward:(id)s { if (self.onForward) self.onForward(); }
 - (void)doUp:(id)s      { if (self.onUp) self.onUp(); }
 
+- (void)setShowsToolbarBackground:(BOOL)v
+{
+    _showsToolbarBackground = v;
+    // 整条有底时，路径那块自己就不能再有底——否则是「条里套条」。
+    _crumbBox.layer.backgroundColor = v ? [NSColor clearColor].CGColor
+                                        : Z7ChromeTint().CGColor;
+    [self setNeedsLayout:YES];
+    [self setNeedsDisplay:YES];
+}
+
+- (void)setHidesForward:(BOOL)v
+{
+    _hidesForward = v;
+    _fwd.hidden = v;
+    [self setNeedsLayout:YES];
+}
+
+- (void)setAccessoryView:(NSView *)v
+{
+    if (_accessoryView == v) return;
+    [_accessoryView removeFromSuperview];
+    _accessoryView = v;
+    if (v) [self addSubview:v];
+    [self setNeedsLayout:YES];
+}
+
 - (void)updateWithCrumbs:(NSArray<NSArray<NSString *> *> *)crumbs
                  canBack:(BOOL)canBack
               canForward:(BOOL)canForward
@@ -446,17 +554,11 @@ NSArray<NSArray<NSString *> *> *Z7CrumbsForPath(NSString *archiveName, NSString 
 
         NSButton *chip = [NSButton buttonWithTitle:title target:self action:@selector(doPickChip:)];
         chip.bordered = NO;
-        chip.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightRegular];
-        chip.contentTintColor = [NSColor secondaryLabelColor];
         chip.identifier = path;
-        // 用 attributedTitle 才能让颜色跟随深浅色，同时保留 NSButton 的点击行为。
-        chip.attributedTitle = [[NSAttributedString alloc] initWithString:title attributes:@{
-            NSFontAttributeName: [NSFont systemFontOfSize:11.5],
-            NSForegroundColorAttributeName: [NSColor secondaryLabelColor],
-        }];
         [_crumbBox addSubview:chip];
         [_chips addObject:chip];
     }
+    [self styleChips];
 
     _back.enabled = canBack;
     _fwd.enabled = canForward;
@@ -475,6 +577,24 @@ NSArray<NSArray<NSString *> *> *Z7CrumbsForPath(NSString *archiveName, NSString 
     if (self.onPick) self.onPick(sender.identifier ?: @"");
 }
 
+/// 路径片段的字号与颜色。工具条模式（Mini）下它是「我在这里」——用主文字色
+/// 13pt；独立模式（工作区）下是可点的祖先——次要色 11.5pt。
+- (void)styleChips
+{
+    const BOOL bar = self.showsToolbarBackground;
+    NSFont *font = [NSFont systemFontOfSize:(bar ? 13.0 : 11.5)];
+    NSColor *fg = bar ? [NSColor labelColor] : [NSColor secondaryLabelColor];
+    for (NSButton *chip in _chips) {
+        chip.font = font;
+        chip.attributedTitle = [[NSAttributedString alloc] initWithString:chip.title ?: @""
+                                                             attributes:@{
+            NSFontAttributeName: font,
+            NSForegroundColorAttributeName: fg,
+        }];
+    }
+    [self setNeedsLayout:YES];
+}
+
 /// 手动排版。理由：面包屑的可见数量取决于可用宽度，而「从左侧丢弃」这个规则
 /// 用约束表达不出来（栈视图只会整体溢出或压缩文字，而压缩文字会让当前目录名
 /// 看不全，这恰恰是最不该被截断的那一段）。
@@ -482,25 +602,45 @@ NSArray<NSArray<NSString *> *> *Z7CrumbsForPath(NSString *archiveName, NSString 
 {
     [super layout];
 
-    const CGFloat bh = 22.0;
-    const CGFloat by = floor((NSHeight(self.bounds) - bh) / 2.0);
-    CGFloat x = 0;
+    const BOOL bar = self.showsToolbarBackground;
+    const CGFloat H = NSHeight(self.bounds);
+    const CGFloat barH = bar ? MIN(44.0, MAX(0.0, H - 8.0)) : 0.0;
+    _barRect = bar ? NSMakeRect(0, floor((H - barH) / 2.0), NSWidth(self.bounds), barH)
+                   : NSZeroRect;
+
+    const CGFloat btnSize = 26.0;
+    const CGFloat cy = floor((H - btnSize) / 2.0);
+    CGFloat x = bar ? 12.0 : 0.0;
     for (Z7CircleButton *b in @[_back, _fwd, _up]) {
-        b.frame = NSMakeRect(x, by, 26, 26);
-        x += 28;
+        if (b.hidden) continue;
+        b.frame = NSMakeRect(x, cy, btnSize, btnSize);
+        x += btnSize + 4.0;
     }
-    x += 4;
+    x += bar ? 8.0 : 4.0;
 
-    const CGFloat boxH = 24.0;
-    _crumbBox.frame = NSMakeRect(x, floor((NSHeight(self.bounds) - boxH) / 2.0),
-                                 MAX(0, NSWidth(self.bounds) - x), boxH);
+    // 附加控件先落位，路径区拿剩下的宽度——它与面包屑抢空间时永远是面包屑让路，
+    // 因为视图切换是固定尺寸的，而路径可以被截。
+    CGFloat right = NSWidth(self.bounds) - (bar ? 10.0 : 0.0);
+    if (_accessoryView) {
+        NSSize acc = _accessoryView.frame.size;
+        if (acc.width < 1.0) acc = _accessoryView.intrinsicContentSize;
+        right -= acc.width;
+        _accessoryView.frame = NSMakeRect(right, floor((H - acc.height) / 2.0),
+                                          acc.width, acc.height);
+        right -= 6.0;
+    }
 
-    const CGFloat padX = 6.0;
-    const CGFloat sepW = 12.0;
+    const CGFloat boxH = bar ? 26.0 : 24.0;
+    _crumbBox.frame = NSMakeRect(x, floor((H - boxH) / 2.0), MAX(0.0, right - x), boxH);
+
+    const CGFloat padX = bar ? 2.0 : 6.0;
+    const CGFloat sepW = bar ? 10.0 : 12.0;
+    NSFont *chipFont = [NSFont systemFontOfSize:(bar ? 13.0 : 11.5)];
     NSMutableArray<NSNumber *> *widths = [NSMutableArray array];
     CGFloat total = padX;
     for (NSButton *chip in _chips) {
-        CGFloat w = ceil([chip.title sizeWithAttributes:@{NSFontAttributeName: chip.font}].width) + 12.0;
+        CGFloat w = ceil([chip.title sizeWithAttributes:@{NSFontAttributeName: chipFont}].width)
+                    + (bar ? 8.0 : 12.0);
         [widths addObject:@(w)];
         total += w + sepW;
     }
@@ -513,10 +653,6 @@ NSArray<NSArray<NSString *> *> *Z7CrumbsForPath(NSString *archiveName, NSString 
     while (total > avail && firstVisible < (NSInteger)_chips.count - 1) {
         total -= [widths[firstVisible] doubleValue] + sepW;
         firstVisible++;
-        if (firstVisible == 1 && _chips.count > 2) {
-            // 跳过根之后先保留一个「…」的位置感：把根与省略后的第一项之间的
-            // 间隔继续算作一个片段的宽度，避免逐项试算时来回抖动。
-        }
     }
 
     CGFloat cx = padX;
@@ -540,6 +676,16 @@ NSArray<NSArray<NSString *> *> *Z7CrumbsForPath(NSString *archiveName, NSString 
 - (void)drawRect:(NSRect)dirtyRect
 {
     [super drawRect:dirtyRect];
+
+    // 整条工具条的底：比窗口底色深一档的圆角条。ArcZip Mini 的那一行就是它，
+    // 少了这一层，后退/加号与路径会直接浮在列表上，看起来像漏了背景。
+    if (!NSIsEmptyRect(_barRect)) {
+        NSBezierPath *p = [NSBezierPath bezierPathWithRoundedRect:_barRect
+                                                         xRadius:11.0 yRadius:11.0];
+        [Z7ChromeTint() setFill];
+        [p fill];
+    }
+
     NSDictionary *attrs = @{
         NSFontAttributeName: [NSFont systemFontOfSize:11],
         NSForegroundColorAttributeName: [NSColor tertiaryLabelColor],
@@ -547,6 +693,143 @@ NSArray<NSArray<NSString *> *> *Z7CrumbsForPath(NSString *archiveName, NSString 
     for (NSValue *v in _sepPoints) {
         [[@"›" stringByAppendingString:@""] drawAtPoint:v.pointValue withAttributes:attrs];
     }
+}
+
+@end
+
+#pragma mark - 视图切换
+
+@implementation Z7IconSegmented {
+    NSMutableArray<NSView *> *_segViews;
+    NSMutableArray<NSImageView *> *_icons;
+    NSTrackingArea *_area;
+    NSInteger _hoverIndex;
+}
+
+- (instancetype)initWithFrame:(NSRect)frame
+{
+    if ((self = [super initWithFrame:frame])) {
+        self.wantsLayer = YES;
+        self.layer.cornerRadius = 9.0;
+        self.layer.backgroundColor = Z7ChromeTint().CGColor;
+        _segViews = [NSMutableArray array];
+        _icons = [NSMutableArray array];
+        _segmentWidth = 30.0;
+        _hoverIndex = -1;
+    }
+    return self;
+}
+
+- (BOOL)isFlipped { return YES; }
+
+- (void)setSymbolNames:(NSArray<NSString *> *)names
+{
+    _symbolNames = [names copy];
+    for (NSView *v in _segViews) [v removeFromSuperview];
+    [_segViews removeAllObjects];
+    [_icons removeAllObjects];
+
+    for (NSString *n in names) {
+        NSView *seg = [[NSView alloc] initWithFrame:NSZeroRect];
+        seg.wantsLayer = YES;
+        seg.layer.cornerRadius = 7.0;
+        [self addSubview:seg];
+        [_segViews addObject:seg];
+
+        NSImageView *iv = [[NSImageView alloc] initWithFrame:NSZeroRect];
+        iv.image = Z7Symbol(n, 13.0, NSFontWeightMedium);
+        iv.imageScaling = NSImageScaleProportionallyDown;
+        [seg addSubview:iv];
+        [_icons addObject:iv];
+    }
+    [self setNeedsLayout:YES];
+    [self invalidateIntrinsicContentSize];
+}
+
+- (void)setSelectedIndex:(NSInteger)index
+{
+    _selectedIndex = index;
+    [self refreshAppearance];
+}
+
+- (void)refreshAppearance
+{
+    for (NSInteger i = 0; i < (NSInteger)_segViews.count; i++) {
+        const BOOL on = (i == self.selectedIndex);
+        NSView *seg = _segViews[(NSUInteger)i];
+        NSImageView *iv = _icons[(NSUInteger)i];
+        // 选中段紫底白图标；未选中段给一层白底（与工具条的灰底拉开一档），
+        // 这样两段是「两个可点的方块」而不是「一个符号旁边一个紫块」。
+        if (on) {
+            NSColor *accent = Z7Accent();
+            seg.layer.backgroundColor = accent.CGColor;
+            seg.layer.borderWidth = 0.0;
+        } else {
+            NSColor *base = [NSColor windowBackgroundColor];
+            seg.layer.backgroundColor = [base colorWithAlphaComponent:0.85].CGColor;
+            seg.layer.borderWidth = 0.5;
+            NSColor *edge = [NSColor labelColor];
+            seg.layer.borderColor = [edge colorWithAlphaComponent:0.06].CGColor;
+        }
+        iv.contentTintColor = on ? [NSColor whiteColor] : [NSColor secondaryLabelColor];
+        iv.alphaValue = (on || _hoverIndex == i) ? 1.0 : 0.85;
+    }
+}
+
+- (NSSize)intrinsicContentSize
+{
+    CGFloat w = MAX(1, (CGFloat)_segViews.count) * self.segmentWidth + 4.0;
+    return NSMakeSize(w, 28.0);
+}
+
+- (void)layout
+{
+    [super layout];
+    const CGFloat segH = MAX(0.0, NSHeight(self.bounds) - 6.0);
+    for (NSInteger i = 0; i < (NSInteger)_segViews.count; i++) {
+        _segViews[(NSUInteger)i].frame =
+            NSMakeRect(2.0 + i * self.segmentWidth, 3.0, self.segmentWidth, segH);
+        _icons[(NSUInteger)i].frame = NSMakeRect(0, 0, self.segmentWidth, segH);
+    }
+    [self refreshAppearance];
+}
+
+- (void)updateTrackingAreas
+{
+    [super updateTrackingAreas];
+    if (_area) [self removeTrackingArea:_area];
+    _area = [[NSTrackingArea alloc] initWithRect:self.bounds
+                                         options:(NSTrackingMouseMoved |
+                                                  NSTrackingMouseEnteredAndExited |
+                                                  NSTrackingActiveInKeyWindow)
+                                           owner:self userInfo:nil];
+    [self addTrackingArea:_area];
+}
+
+- (void)mouseMoved:(NSEvent *)e
+{
+    NSPoint p = [self convertPoint:e.locationInWindow fromView:nil];
+    NSInteger idx = (NSInteger)floor((p.x - 2.0) / self.segmentWidth);
+    if (idx < 0 || idx >= (NSInteger)_segViews.count) idx = -1;
+    if (idx != _hoverIndex) {
+        _hoverIndex = idx;
+        [self refreshAppearance];
+    }
+}
+
+- (void)mouseExited:(NSEvent *)e
+{
+    if (_hoverIndex != -1) { _hoverIndex = -1; [self refreshAppearance]; }
+}
+
+- (void)mouseDown:(NSEvent *)e
+{
+    NSPoint p = [self convertPoint:e.locationInWindow fromView:nil];
+    NSInteger idx = (NSInteger)floor((p.x - 2.0) / self.segmentWidth);
+    if (idx < 0 || idx >= (NSInteger)_segViews.count) return;
+    if (idx == self.selectedIndex) return;
+    self.selectedIndex = idx;
+    if (self.onChange) self.onChange(idx);
 }
 
 @end

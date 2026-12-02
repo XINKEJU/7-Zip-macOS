@@ -5758,6 +5758,10 @@ static NSString *UniqueArchivePath(NSString *dir, NSString *base, NSString *ext)
 /// 活着的 Mini 浮层。与完整工作区分开维护：两者是不同的窗口类型，
 /// 「复用空窗口」的逻辑只对工作区成立，浮层每次都是新的。
 @property (nonatomic, strong) NSMutableArray<Z7MiniController *> *miniControllers;
+
+/// 命令行带进来的归档路径。main() 里同步记下，用于让 didFinishLaunching
+/// 知道「这一次启动本来就要开窗口」，不要多补一个空工作区。
+@property (nonatomic, copy) NSString *launchPath;
 /// 菜单栏状态图标。nil 表示当前不显示。
 @property (nonatomic, strong) NSStatusItem *statusItem;
 @end
@@ -6024,7 +6028,13 @@ static NSString *UniqueArchivePath(NSString *dir, NSString *base, NSString *ext)
     //
     // 再顺延一个 runloop：`application:openURLs:` 在部分启动路径上晚于
     // didFinishLaunching 到达，同步判断会误以为「没有窗口」而多开一个空的。
-    dispatch_async(dispatch_get_main_queue(), ^{
+    //
+    // 命令行参数走的是 afterDelay:0.4（见 main()），比这里晚得多。所以除了
+    // 顺延一个 runloop，还要认「本次启动带了文件」这个事实——否则 0.4 秒后
+    // 归档弹出 Mini 时，屏幕上已经有一个空工作区在说「未打开归档」。
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (self.launchPath.length) return;
         if (self.windowControllers.count == 0 && self.miniControllers.count == 0) {
             [self newWindowAndShow:YES];
         }
@@ -6544,6 +6554,7 @@ int main(int argc, const char *argv[])
         for (int i = 1; i < argc; i++) {
             NSString *a = [NSString stringWithUTF8String:argv[i]];
             if (a.length && ![a hasPrefix:@"-"]) {
+                delegate.launchPath = a;
                 [delegate performSelector:@selector(openPathOnLaunch:)
                                withObject:a
                                afterDelay:0.4];
