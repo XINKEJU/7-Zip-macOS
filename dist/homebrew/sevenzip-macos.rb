@@ -44,11 +44,11 @@
 class SevenzipMacos < Formula
   desc "File archiver with a high compression ratio (native macOS build)"
   homepage "https://www.7-zip.org/"
-  # The release tag carries the port's revision suffix (v26.03.3) while the
+  # The release tag carries the port's revision suffix (v26.03.4) while the
   # artefact filenames keep the upstream version (26.03) -- `version` below must
   # stay 26.03 because the formula's test block asserts that `7zz i` prints it.
-  url "https://github.com/XINKEJU/7-Zip-macOS/releases/download/v26.03.3/7zip-macos-26.03-macos-arm64.tar.gz"
-  sha256 "3d74c132459418066c0d7d66f44d7463e99efae522557167198204d287efb8a7"
+  url "https://github.com/XINKEJU/7-Zip-macOS/releases/download/v26.03.4/7zip-macos-26.03-macos-arm64.tar.gz"
+  sha256 "5cec15e16aa0e2cf005fe5731f1334d4f3454b06cbebf30320c39be1949df097"
   version "26.03"
   license "LGPL-2.1-or-later"
 
