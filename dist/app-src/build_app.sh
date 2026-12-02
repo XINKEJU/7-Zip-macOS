@@ -62,6 +62,9 @@ clang -fobjc-arc -fmodules -Wall -O2 \
       -framework UserNotifications \
       -o "$BUILD/app-arm64" "$HERE/main.m" "$HERE/Z7StatusItem.m" "$HERE/Z7ListContextMenu.m" \
                             "$HERE/Z7CompressionPrefs.m" "$HERE/Z7OutlineView.m" \
+                            "$HERE/Z7FileKind.m" "$HERE/Z7Geometry.m" \
+                            "$HERE/Z7HoverPreview.m" "$HERE/Z7Flow.m" \
+                            "$HERE/Z7PurposePresets.m" \
       "$LIB/lib7zbridgeobjc.a" "$LIB/lib7zbridge.a" \
       $EXT_CODEC_LIBS \
       -L"$LIB" -l7z -lc++ \

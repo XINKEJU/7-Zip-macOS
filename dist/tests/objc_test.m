@@ -15,12 +15,19 @@
 // runtime（class_addMethod 的装配结果只能从 type encoding 上核对）。
 #import <AppKit/AppKit.h>
 #import <objc/runtime.h>
+#include <math.h>
+#include <unistd.h>
 
 #import "SevenZipEngineObjC.h"
 #import "Z7StatusItem.h"
 #import "Z7ListContextMenu.h"
 #import "Z7CompressionPrefs.h"
 #import "Z7OutlineView.h"
+#import "Z7FileKind.h"
+#import "Z7Geometry.h"
+#import "Z7HoverPreview.h"
+#import "Z7Flow.h"
+#import "Z7PurposePresets.h"
 #include "mini_rar.h"
 
 static int g_pass = 0;
@@ -181,6 +188,89 @@ static NSString *WriteFile(NSString *path, NSString *contents) {
 
 static BOOL FileExists(NSString *p) {
     return [[NSFileManager defaultManager] fileExistsAtPath:p];
+}
+
+#pragma mark - 悬浮预览 / Flow / 用途预设的替身
+
+/// 可手动触发的定时器。悬浮预览的时序断言（1.0 / 0.08 / 0.15 秒）若靠真实
+/// dispatch_after 去等，测试会又慢又不稳；注入调度器后可精确到「排期存在与否」。
+@interface TestHoverClock : NSObject
+@property (nonatomic, strong) NSMutableArray<dispatch_block_t> *blocks;
+@property (nonatomic, strong) NSMutableArray<NSNumber *> *delays;
+- (void)fireAll;
+@end
+
+@implementation TestHoverClock
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _blocks = [NSMutableArray array];
+        _delays = [NSMutableArray array];
+    }
+    return self;
+}
+- (void)fireAll {
+    NSArray<dispatch_block_t> *pending = [self.blocks copy];
+    [self.blocks removeAllObjects];
+    for (dispatch_block_t b in pending) b();
+}
+@end
+
+@interface TestHoverPresenter : NSObject <Z7HoverPreviewPresenting>
+@property (nonatomic) BOOL visible;
+@property (nonatomic) NSInteger shows;
+@property (nonatomic) NSInteger hides;
+@property (nonatomic, strong) Z7HoverPayload *lastPayload;
+@property (nonatomic) NSPoint lastPoint;
+@end
+
+@implementation TestHoverPresenter
+- (void)z7_showHoverPreview:(Z7HoverPayload *)payload atPoint:(NSPoint)screenPoint {
+    _shows++;
+    _visible = YES;
+    _lastPayload = payload;
+    _lastPoint = screenPoint;
+}
+- (void)z7_hideHoverPreview {
+    _hides++;
+    _visible = NO;
+}
+- (BOOL)z7_hoverPreviewVisible { return _visible; }
+@end
+
+@interface TestHoverDelegate : NSObject <Z7OutlineHoverDelegate>
+@property (nonatomic) NSInteger calls;
+@property (nonatomic) NSInteger endCalls;
+@property (nonatomic) NSInteger lastRow;
+@property (nonatomic) NSPoint lastPoint;
+@end
+
+@implementation TestHoverDelegate
+- (void)outline:(NSOutlineView *)outline hoverRow:(NSInteger)row atScreenPoint:(NSPoint)point {
+    _calls++;
+    _lastRow = row;
+    _lastPoint = point;
+}
+- (void)outlineDidEndHover:(NSOutlineView *)outline { _endCalls++; }
+@end
+
+static BOOL RectEq(NSRect a, NSRect b) {
+    return fabs(a.origin.x - b.origin.x) < 0.01 &&
+           fabs(a.origin.y - b.origin.y) < 0.01 &&
+           fabs(a.size.width - b.size.width) < 0.01 &&
+           fabs(a.size.height - b.size.height) < 0.01;
+}
+
+/// 推动主 run loop 一小会儿，让后台取数完成后派回主队列的展示动作有机会执行。
+static void PumpMainRunLoop(NSTimeInterval seconds) {
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:seconds];
+    while ([deadline timeIntervalSinceNow] > 0) {
+        @autoreleasepool {
+            [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
+                                     beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+        }
+        usleep(1000);
+    }
 }
 
 int main(int argc, const char *argv[]) {
@@ -526,7 +616,7 @@ int main(int argc, const char *argv[]) {
                 kZ7OptVolumeKey, kZ7OptEncMethKey, kZ7OptEncHeaderKey,
                 kZ7OptCompHeaderKey, kZ7OptFullPathsKey, kZ7OptExcludeJunkKey,
                 kZ7OptVerifyKey, kZ7OptSeparateKey, kZ7OptUpdateModeKey,
-                kZ7OptAdvancedKey,
+                kZ7OptAdvancedKey, kZ7OptPurposeKey,
             ];
             NSDictionary *defs = Z7CompressionPrefsDefaults();
             ok(defs.count == keys.count,
@@ -770,6 +860,280 @@ int main(int argc, const char *argv[]) {
                 ok(!FileExists([revDir stringByAppendingPathComponent:@"Audio/root.bin.partial"]),
                    @"倒序解压后没有 .partial 残留");
             }
+        }
+
+        printf("\n== P. 文件类型判定与悬浮载荷 ==\n");
+        {
+            ok(Z7FileKindForName(@"photo.JPG") == Z7FileKindImage,
+               @"大写扩展名按图片识别");
+            ok(Z7FileKindForName(@"src/docs/readme.md") == Z7FileKindText,
+               @"带路径的条目按末段扩展名识别");
+            ok(Z7FileKindForName(@"Safari.app") == Z7FileKindApplication,
+               @".app 识别为应用（必须先于「目录」判断）");
+            ok(Z7FileKindForName(@"font.otf") == Z7FileKindFont, @"字体识别");
+            ok(Z7FileKindForName(@"合同.docx") == Z7FileKindDocument, @"文档识别");
+            ok(Z7FileKindForName(@"payload.bin") == Z7FileKindOther, @"未知扩展名归为其它");
+            ok(Z7FileKindForName(@"") == Z7FileKindOther, @"空名归为其它");
+            ok(Z7FileKindIsInlinePreviewable(Z7FileKindImage) &&
+               Z7FileKindIsInlinePreviewable(Z7FileKindText) &&
+               !Z7FileKindIsInlinePreviewable(Z7FileKindDocument),
+               @"只有图片与文本可内联预览");
+
+            // 判定只看名字：这里用位图表示冒充 .png，验的是「图片字节 -> 图片载荷」
+            NSBitmapImageRep *rep = [[NSBitmapImageRep alloc]
+                initWithBitmapDataPlanes:NULL pixelsWide:2 pixelsHigh:2
+                             bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES
+                              isPlanar:NO colorSpaceName:NSCalibratedRGBColorSpace
+                               bytesPerRow:0 bitsPerPixel:0];
+            NSImage *img = [[NSImage alloc] initWithSize:NSMakeSize(2, 2)];
+            if (rep) [img addRepresentation:rep];
+            NSData *imgData = img.TIFFRepresentation;
+            Z7HoverPayload *pi = Z7HoverPayloadMake(@"a.png", @"4 B", imgData, NO);
+            ok(pi.kind == Z7HoverPreviewKindImage && pi.image != nil,
+               @"图片字节给出图片载荷");
+
+            NSData *txt = [@"hello" dataUsingEncoding:NSUTF8StringEncoding];
+            Z7HoverPayload *pt = Z7HoverPayloadMake(@"a.txt", @"5 B", txt, NO);
+            ok(pt.kind == Z7HoverPreviewKindText && [pt.text isEqualToString:@"hello"],
+               @"文本字节给出文本载荷");
+
+            // 扩展名说它是 txt，内容却是二进制：不能糊一屏乱码上去。
+            uint8_t bin[8] = {0x7f, 0x45, 0x4c, 0x00, 0x01, 0x02, 0x03, 0x04};
+            Z7HoverPayload *pb = Z7HoverPayloadMake(@"a.txt", @"8 B",
+                                                    [NSData dataWithBytes:bin length:8], NO);
+            ok(pb.kind == Z7HoverPreviewKindInfo, @"含 NUL 的内容不硬当文本渲染");
+
+            Z7HoverPayload *pl = Z7HoverPayloadMake(@"huge.log", @"3 MB", nil, YES);
+            ok(pl.kind == Z7HoverPreviewKindInfo, @"超限条目降级为信息卡");
+
+            NSMutableString *longText = [NSMutableString string];
+            for (int i = 0; i < 5000; i++) [longText appendString:@"x"];
+            Z7HoverPayload *pLong = Z7HoverPayloadMake(@"big.log", @"5 KB",
+                [longText dataUsingEncoding:NSUTF8StringEncoding], NO);
+            ok(pLong.kind == Z7HoverPreviewKindText &&
+               pLong.text.length >= 1400 && pLong.text.length <= 1502 &&
+               [pLong.text hasSuffix:@"…"],
+               @"超长文本截断并加省略号");
+        }
+
+        printf("\n== Q. Flow 决策 ==\n");
+        {
+            Z7FlowItem *(^item)(NSString *, BOOL) = ^Z7FlowItem *(NSString *name, BOOL isDir) {
+                return [Z7FlowItem itemWithName:name path:name index:0 isDirectory:isDir];
+            };
+
+            ok(Z7FlowDecide(@[]) == Z7FlowActionNone, @"无选中：不给主动作");
+            ok(Z7FlowDecide(@[item(@"notes.md", NO)]) == Z7FlowActionOpenWithDefaultApp,
+               @"文本：用默认应用打开");
+            ok(Z7FlowDecide(@[item(@"photo.png", NO)]) == Z7FlowActionOpenWithDefaultApp,
+               @"图片：用默认应用打开");
+            ok(Z7FlowDecide(@[item(@"data.bin", NO)]) == Z7FlowActionExtract,
+               @"未知类型：解压");
+            ok(Z7FlowDecide(@[item(@"folder", YES)]) == Z7FlowActionExtract,
+               @"普通目录：解压");
+            ok(Z7FlowDecide(@[item(@"Foo.app", YES)]) == Z7FlowActionInstallApp,
+               @".app：安装应用");
+            ok(Z7FlowDecide(@[item(@"Foo.ttf", NO)]) == Z7FlowActionInstallFont,
+               @"字体：安装字体");
+            ok(Z7FlowDecide(@[item(@"a.txt", NO), item(@"b.txt", NO)]) == Z7FlowActionExtractAll,
+               @"多选：全部解压");
+
+            BOOL allTitled = YES;
+            for (NSInteger k = Z7FlowActionInstallApp; k <= Z7FlowActionExtractAll; k++) {
+                if (Z7FlowActionTitle((Z7FlowActionKind)k).length == 0 ||
+                    Z7FlowActionSymbol((Z7FlowActionKind)k).length == 0) allTitled = NO;
+            }
+            ok(allTitled, @"每个 Flow 动作都有标题与 SF Symbol");
+        }
+
+        printf("\n== R. 用途预设与 Windows 命名体检 ==\n");
+        {
+            Z7CompressionOptions *o = [[Z7CompressionOptions alloc] init];
+            o.format = @"tar"; o.level = 1; o.excludeMacJunk = NO; o.solid = NO;
+
+            Z7PurposePresetApply(Z7PurposePresetWindows, o);
+            ok([o.format isEqualToString:@"zip"] &&
+               [o.method isEqualToString:@"Deflate"] &&
+               o.excludeMacJunk && o.level == 5 && !o.solid,
+               @"Windows 预设：zip + Deflate + 清理资源文件");
+
+            Z7PurposePresetApply(Z7PurposePresetLinuxServer, o);
+            ok([o.format isEqualToString:@"tar.gz"] && o.excludeMacJunk,
+               @"Linux 预设：tar.gz + 清理资源文件");
+
+            Z7PurposePresetApply(Z7PurposePresetArchiveBackup, o);
+            ok([o.format isEqualToString:@"7z"] && o.level == 9 && o.solid && !o.excludeMacJunk,
+               @"存档预设：7z 最高压缩 + 固实 + 保留元信息");
+
+            o.format = @"zip";
+            Z7PurposePresetApply(Z7PurposePresetCustom, o);
+            ok([o.format isEqualToString:@"zip"], @"「自定义」不改动任何参数");
+            ok(Z7PurposePresetTitle(Z7PurposePresetWindows).length > 0 &&
+               Z7PurposePresetDetail(Z7PurposePresetArchiveBackup).length > 0,
+               @"预设标题与说明可读");
+
+            ok(Z7WindowsNameProblems(@"报告-2026.pdf") == Z7WindowsNameProblemNone,
+               @"合法中文名无问题");
+            ok((Z7WindowsNameProblems(@"a<b>.txt") & Z7WindowsNameProblemIllegalCharacter) != 0,
+               @"检出非法字符 < >");
+            ok((Z7WindowsNameProblems(@"CON.txt") & Z7WindowsNameProblemReservedName) != 0,
+               @"CON.txt 是 Windows 保留名");
+            ok((Z7WindowsNameProblems(@"com3") & Z7WindowsNameProblemReservedName) != 0,
+               @"com3 是保留名（大小写不敏感）");
+            ok((Z7WindowsNameProblems(@"name.") & Z7WindowsNameProblemTrailingDotOrSpace) != 0,
+               @"结尾的点会被 Windows 静默去掉");
+            ok((Z7WindowsNameProblems(@"name ") & Z7WindowsNameProblemTrailingDotOrSpace) != 0,
+               @"结尾的空格会被 Windows 静默去掉");
+            ok((Z7WindowsNameProblems(@"a\nb") & Z7WindowsNameProblemControlCharacter) != 0,
+               @"控制字符单独归类");
+            ok((Z7WindowsNameProblems(@"") & Z7WindowsNameProblemEmpty) != 0, @"空文件名");
+
+            ok([Z7WindowsNameSuggestion(@"a<b>.txt") isEqualToString:@"a_b_.txt"],
+               @"非法字符换成下划线");
+            ok([Z7WindowsNameSuggestion(@"CON.txt") isEqualToString:@"_CON.txt"],
+               @"保留名前加下划线");
+            ok([Z7WindowsNameSuggestion(@"name. ") isEqualToString:@"name"],
+               @"去掉结尾的点与空格");
+            ok([Z7WindowsNameSuggestion(@"") isEqualToString:@"untitled"],
+               @"空名给出占位名");
+
+            // 弹窗里写着「建议改为」，那个建议就必须真能通过体检——否则等于骗人。
+            ok(Z7WindowsNameProblems(Z7WindowsNameSuggestion(@"a<b>.txt")) == Z7WindowsNameProblemNone &&
+               Z7WindowsNameProblems(Z7WindowsNameSuggestion(@"CON.txt")) == Z7WindowsNameProblemNone &&
+               Z7WindowsNameProblems(Z7WindowsNameSuggestion(@"name. ")) == Z7WindowsNameProblemNone,
+               @"建议名本身能通过体检");
+        }
+
+        printf("\n== S. 贴边定位几何 ==\n");
+        {
+            NSRect screen = NSMakeRect(0, 0, 1000, 800);
+
+            NSRect r1 = Z7HoverPanelFrame(NSMakeSize(320, 220), NSMakePoint(500, 400), screen);
+            ok(RectEq(r1, NSMakeRect(516, 164, 320, 220)),
+               @"常规位置：浮窗贴光标右下 16pt");
+
+            NSRect r2 = Z7HoverPanelFrame(NSMakeSize(320, 220), NSMakePoint(950, 400), screen);
+            ok(RectEq(r2, NSMakeRect(614, 164, 320, 220)),
+               @"靠右边缘：翻到光标左侧");
+
+            NSRect r3 = Z7HoverPanelFrame(NSMakeSize(320, 220), NSMakePoint(500, 60), screen);
+            ok(RectEq(r3, NSMakeRect(516, 76, 320, 220)),
+               @"靠下边缘：翻到光标上方");
+
+            NSRect tiny = NSMakeRect(0, 0, 200, 120);
+            NSRect r4 = Z7HoverPanelFrame(NSMakeSize(320, 220), NSMakePoint(100, 60), tiny);
+            ok(RectEq(r4, NSMakeRect(0, 0, 320, 220)),
+               @"屏幕比浮窗还小：贴左下，不出现负坐标");
+
+            NSRect w = Z7WindowFrameNearPoint(NSMakeSize(560, 420), NSMakePoint(500, 400), screen);
+            // 右侧放不下（500+12+560 > 1000）翻到左边得 -72，再夹进可视区 → 0；
+            // 下方放不下翻到上方得 412，顶边 832 超出 800，再夹回 380。
+            ok(RectEq(w, NSMakeRect(0, 380, 560, 420)),
+               @"窗口就近弹出：放不下时先翻转、再夹进可视区");
+        }
+
+        printf("\n== T. 列表悬停通道 ==\n");
+        {
+            NSWindow *win = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 400, 300)
+                                                        styleMask:NSWindowStyleMaskBorderless
+                                                          backing:NSBackingStoreBuffered
+                                                            defer:NO];
+            Z7OutlineView *ov = [[Z7OutlineView alloc] initWithFrame:NSMakeRect(0, 0, 400, 300)];
+            [win.contentView addSubview:ov];
+
+            TestHoverDelegate *del = [[TestHoverDelegate alloc] init];
+            ov.hoverDelegate = del;
+
+            NSEvent *e = [NSEvent mouseEventWithType:NSEventTypeMouseMoved
+                                            location:NSMakePoint(30, 30)
+                                       modifierFlags:0
+                                           timestamp:0
+                                        windowNumber:win.windowNumber
+                                             context:nil
+                                         eventNumber:0
+                                          clickCount:0
+                                            pressure:0];
+            [ov mouseMoved:e];
+            ok(del.calls == 1 && del.lastRow == -1,
+               @"mouseMoved: 到达 hoverDelegate（空表返回 -1）");
+
+            [ov mouseExited:e];
+            ok(del.endCalls == 1, @"mouseExited: 通知收起浮窗");
+        }
+
+        printf("\n== U. 悬浮预览调度 ==\n");
+        {
+            TestHoverClock *clock = [[TestHoverClock alloc] init];
+            TestHoverPresenter *presenter = [[TestHoverPresenter alloc] init];
+            __block uint32_t requested = UINT32_MAX;
+
+            Z7HoverPreviewController *c = [[Z7HoverPreviewController alloc]
+                initWithPresenter:presenter
+                         provider:^NSData *(uint32_t index, NSUInteger maxBytes, BOOL *tooLarge) {
+                requested = index;
+                return [@"hi" dataUsingEncoding:NSUTF8StringEncoding];
+            }];
+            c.scheduler = ^id(NSTimeInterval delay, dispatch_block_t work) {
+                dispatch_block_t token = [work copy];
+                [clock.blocks addObject:token];
+                [clock.delays addObject:@(delay)];
+                return token;
+            };
+            c.canceller = ^(id token) {
+                NSUInteger i = [clock.blocks indexOfObjectIdenticalTo:token];
+                if (i != NSNotFound) [clock.blocks removeObjectAtIndex:i];
+            };
+
+            Z7HoverTarget t = {7, NO, YES};
+            [c hoverTarget:t name:@"a.txt" detail:@"2 B" row:2 atPoint:NSMakePoint(100, 100)];
+            ok(clock.blocks.count == 1 && fabs(clock.delays.firstObject.doubleValue - 1.0) < 0.001,
+               @"首次悬停排期 1.0s");
+            ok(presenter.shows == 0, @"排期期间不弹窗");
+
+            [clock fireAll];
+            PumpMainRunLoop(0.3);
+            ok(presenter.shows == 1 && requested == 7, @"到时取数并展示");
+            ok([presenter.lastPayload.title isEqualToString:@"a.txt"], @"载荷标题为文件名");
+
+            [clock.blocks removeAllObjects];
+            [clock.delays removeAllObjects];
+            Z7HoverTarget t2 = {8, NO, YES};
+            [c hoverTarget:t2 name:@"b.txt" detail:@"2 B" row:3 atPoint:NSMakePoint(120, 100)];
+            ok(clock.blocks.count == 1 && fabs(clock.delays.firstObject.doubleValue - 0.08) < 0.001,
+               @"已有浮窗时切换文件用 0.08s 防抖");
+
+            [clock fireAll];
+            PumpMainRunLoop(0.3);
+            ok(presenter.shows == 2 && requested == 8, @"切换后展示的是新文件");
+
+            [clock.blocks removeAllObjects];
+            [clock.delays removeAllObjects];
+            [c endHover];
+            ok(clock.blocks.count == 1 && fabs(clock.delays.firstObject.doubleValue - 0.15) < 0.001,
+               @"离开 0.15s 后收起");
+            [clock fireAll];
+            ok(presenter.hides == 1 && !presenter.visible, @"到时真正收起");
+
+            [clock.blocks removeAllObjects];
+            [clock.delays removeAllObjects];
+            Z7HoverTarget dir = {9, YES, YES};
+            [c hoverTarget:dir name:@"folder" detail:@"" row:4 atPoint:NSMakePoint(50, 50)];
+            ok(clock.blocks.count == 0, @"目录不参与悬停预览");
+
+            // 快速划过多行：只有最后停留的那一行允许弹出来。
+            [clock.blocks removeAllObjects];
+            [clock.delays removeAllObjects];
+            Z7HoverTarget a = {10, NO, YES};
+            [c hoverTarget:a name:@"c.txt" detail:@"" row:5 atPoint:NSMakePoint(60, 60)];
+            Z7HoverTarget b = {11, NO, YES};
+            [c hoverTarget:b name:@"d.txt" detail:@"" row:6 atPoint:NSMakePoint(70, 60)];
+            // 同一行内继续移动：不得重新计时，否则浮窗永远弹不出来。
+            [c hoverTarget:b name:@"d.txt" detail:@"" row:6 atPoint:NSMakePoint(75, 60)];
+            ok(clock.blocks.count == 1, @"同一时刻只有一个待触发的悬停请求");
+
+            [clock fireAll];
+            PumpMainRunLoop(0.3);
+            ok(presenter.shows == 3 && requested == 11, @"只展示最后停留的那一行");
         }
 
         printf("\n== I. 错误路径 ==\n");

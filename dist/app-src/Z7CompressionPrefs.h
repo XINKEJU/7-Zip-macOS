@@ -35,6 +35,9 @@ extern NSString * const kZ7OptVerifyKey;
 extern NSString * const kZ7OptSeparateKey;
 extern NSString * const kZ7OptUpdateModeKey;
 extern NSString * const kZ7OptAdvancedKey;
+/// 用途预设。存整数，因为这里的枚举定义在 Z7PurposePresets.h（依赖引擎头），
+/// 而本文件刻意只依赖 Foundation，好在 objc-test 里独立断言。
+extern NSString * const kZ7OptPurposeKey;
 
 /// 各键的出厂值，直接交给 registerDefaults: 使用。
 ///

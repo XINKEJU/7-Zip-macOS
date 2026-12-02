@@ -22,8 +22,19 @@ NS_ASSUME_NONNULL_BEGIN
 - (NSMenu *)outline:(NSOutlineView *)outline menuForRow:(NSInteger)row;
 @end
 
+/// 悬停出口（悬浮预览用）。单独一个 protocol：keyDelegate 是必需能力，
+/// 悬停是可选增强，混在一起会让所有实现方都被迫实现悬停。
+@protocol Z7OutlineHoverDelegate <NSObject>
+/// row < 0 表示指针在空白处。point 为**屏幕坐标**——浮窗要贴到光标旁，
+/// 只有屏幕坐标才能跨窗口/跨屏使用。
+- (void)outline:(NSOutlineView *)outline hoverRow:(NSInteger)row atScreenPoint:(NSPoint)point;
+/// 指针离开列表、开始滚动、或窗口失去 key 状态。
+- (void)outlineDidEndHover:(NSOutlineView *)outline;
+@end
+
 @interface Z7OutlineView : NSOutlineView
 @property (nonatomic, weak, nullable) id<Z7OutlineKeyDelegate> keyDelegate;
+@property (nonatomic, weak, nullable) id<Z7OutlineHoverDelegate> hoverDelegate;
 @end
 
 NS_ASSUME_NONNULL_END

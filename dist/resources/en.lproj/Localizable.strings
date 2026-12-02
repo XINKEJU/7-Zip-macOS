@@ -72,3 +72,25 @@
 "需要重新启动 7-Zip 后才会生效。" = "7-Zip must be restarted for this change to take effect.";
 "立即重新启动" = "Restart Now";
 "稍后" = "Later";
+
+/* Flow 情境操作 */
+"安装应用" = "Install App";
+"安装字体" = "Install Font";
+"用默认应用打开" = "Open with Default App";
+"解压所选" = "Extract Selected";
+"全部解压" = "Extract All";
+"快速安装（安装应用时移除隔离属性）" = "Quick Install (remove quarantine when installing apps)";
+
+/* 用途预设 */
+"Mac 之间" = "Between Macs";
+"Windows 用户" = "For Windows Users";
+"Linux / 服务器" = "Linux / Server";
+"通用分享" = "General Sharing";
+"存档备份" = "Archive Backup";
+"自定义" = "Custom";
+"保留扩展属性与资源派生文件，Mac 之间互传最完整" = "Keeps extended attributes and resource forks; most faithful between Macs";
+"清理 .DS_Store / __MACOSX / ._*，并检查 Windows 不接受的文件名" = "Removes .DS_Store / __MACOSX / ._* and checks for names Windows rejects";
+"保留权限位与符号链接，tar.gz 在服务器上可直接解开" = "Keeps permissions and symlinks; tar.gz extracts directly on a server";
+"zip 加清理 Mac 垃圾文件，兼容性优先" = "ZIP with Mac metadata removed; compatibility first";
+"7z 最高压缩、固实归档、保留全部元信息" = "7z at maximum compression, solid, keeps all metadata";
+"手动调整的参数组合" = "A hand-tuned combination of settings";

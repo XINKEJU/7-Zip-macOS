@@ -23,6 +23,10 @@ NSString * const kZ7OptVerifyKey      = @"Z7OptVerifyAfter";
 NSString * const kZ7OptSeparateKey    = @"Z7OptSeparate";
 NSString * const kZ7OptUpdateModeKey  = @"Z7OptUpdateMode";
 NSString * const kZ7OptAdvancedKey    = @"Z7OptAdvancedExpanded";
+// 5 = Z7PurposePresetCustom。出厂状态是「自定义」：出厂的那些值（7z / 固实 /
+// 排除资源文件）本来就是逐项调过的组合，硬套某个用途预设反而会让首次启动的
+// 面板显示与背后的值不一致。
+NSString * const kZ7OptPurposeKey     = @"Z7OptPurpose";
 
 // 刻意**不**在这里的两项（不是遗漏，改之前请先读 main.m 里 saveCompressionOptions
 // 末尾那段说明）：
@@ -88,6 +92,7 @@ NSDictionary *Z7CompressionPrefsDefaults(void)
             kZ7OptSeparateKey:    @NO,
             kZ7OptUpdateModeKey:  @"跳过同名",
             kZ7OptAdvancedKey:    @NO,
+            kZ7OptPurposeKey:     @5,   // Z7PurposePresetCustom
         };
     });
     return d;

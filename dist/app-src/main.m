@@ -28,6 +28,9 @@
 #import <signal.h>
 #import <unistd.h>
 #import <stdlib.h>
+#import <errno.h>
+// removexattr：Flow 的「快速安装」在用户显式开启后移除 com.apple.quarantine。
+#import <sys/xattr.h>
 #import <Security/Security.h>
 // class_addMethod / class_getInstanceMethod：菜单栏图标要在本进程内给
 // NSStatusBarButton 补上拖放方法，理由见「菜单栏状态图标」一节。
@@ -38,6 +41,11 @@
 #import "Z7ListContextMenu.h"
 #import "Z7CompressionPrefs.h"
 #import "Z7OutlineView.h"
+#import "Z7FileKind.h"
+#import "Z7Geometry.h"
+#import "Z7HoverPreview.h"
+#import "Z7Flow.h"
+#import "Z7PurposePresets.h"
 
 // 界面文案的本地化入口。
 //
@@ -52,6 +60,11 @@
 static const NSTimeInterval kNoProgressTimeout = 300.0;
 /// 进度节流间隔（技术方案 §7.2）：50ms
 static const NSTimeInterval kProgressThrottle = 0.05;
+
+/// 「快速安装」：安装 .app 时移除 com.apple.quarantine。
+/// 默认关闭，必须由用户在应用菜单里显式开启——移除隔离属性会削弱系统的
+/// 首次运行审查，这个决定不能替用户做。
+static NSString * const kZ7QuickInstallKey = @"Z7QuickInstall";
 
 /// 引擎调用的全局锁。
 ///
@@ -1233,7 +1246,7 @@ static NSImage *FileIcon(NSString *name, BOOL isDir, BOOL isLink)
 @end
 
 @interface MainViewController ()
-    <NSToolbarDelegate>
+    <NSToolbarDelegate, Z7OutlineHoverDelegate>
 
 // 工具栏
 @property (nonatomic, strong) NSToolbar *toolbar;
@@ -1320,6 +1333,23 @@ static NSImage *FileIcon(NSString *name, BOOL isDir, BOOL isLink)
 @property (nonatomic, strong) NSProgressIndicator *progress;
 @property (nonatomic, strong) NSButton *cancelBtn;
 
+// 悬浮预览（§ArcZip 同款体验 FR-02）
+@property (nonatomic, strong) Z7HoverPreviewController *hoverPreview;
+/// 供悬浮预览取数的归档句柄。与任务各自打开的会话分开：任务用完整份即关，
+/// 而悬停是高频、随时可能发生的，不能每次都重新解析头部。
+/// **原子属性是有意的**：读取发生在悬浮取数的后台队列上，写入在主线程，
+/// nonatomic 的强引用在这样的跨线程读写下来回 retain/release 会踩到悬垂指针。
+@property (atomic, strong) Z7Archive *hoverArchive;
+
+// Flow 情境操作（FR-03）
+@property (nonatomic, strong) NSButton *flowButton;
+@property (nonatomic, assign) Z7FlowActionKind flowAction;
+
+// 用途预设（FR-12）
+@property (nonatomic, strong) NSPopUpButton *presetPop;
+@property (nonatomic, strong) NSTextField *presetDetailLabel;
+@property (nonatomic, assign) Z7PurposePreset purposePreset;
+
 // 拖放
 @property (nonatomic, strong) DropView *drop;
 
@@ -1382,6 +1412,19 @@ static NSImage *FileIcon(NSString *name, BOOL isDir, BOOL isLink)
                         count:(NSUInteger)count
                          then:(void (^)(void))then;
 - (void)runSearch;
+
+// 本轮新增：悬浮预览 / Flow / 用途预设
+- (void)buildHoverPreview;
+- (void)updateFlowButton;
+- (void)doFlow:(id)sender;
+- (void)presetChanged:(id)sender;
+- (void)applyPurposePresetToControls:(Z7PurposePreset)preset;
+- (void)markPresetCustom;
+- (void)formatChangedByUser:(id)sender;
+- (void)beginCompressURLs:(NSArray<NSURL *> *)urls;
+- (void)installSelectedApplication;
+- (void)installSelectedFont;
+- (void)openSelectionExternally;
 @end
 
 @implementation MainViewController
@@ -1419,6 +1462,9 @@ static NSImage *FileIcon(NSString *name, BOOL isDir, BOOL isLink)
     [self buildStatusBar];
     [self assembleContent];
     [self buildToolbar];
+    // 悬浮预览必须在 buildTreeAndEmptyState 之后：它的回调挂在列表视图上，
+    // 而列表是在那一步建出来的。
+    [self buildHoverPreview];
 
     [self setLogVisible:NO];
     [self setBusy:NO];
@@ -1574,6 +1620,20 @@ static NSImage *FileIcon(NSString *name, BOOL isDir, BOOL isLink)
     // 会被暂停，输入跟手性就会丢。
     [[NSRunLoop mainRunLoop] addTimer:self.searchPollTimer forMode:NSRunLoopCommonModes];
 
+    // 用途预设：五种「说人话的目标」。它是面板的第一行，因为它决定下面几乎
+    // 所有默认值——先问「要发给谁」，再谈格式与方法。
+    NSMutableArray<NSString *> *presetTitles = [NSMutableArray array];
+    for (NSInteger p = Z7PurposePresetMacToMac; p <= Z7PurposePresetCustom; p++) {
+        [presetTitles addObject:Z7PurposePresetTitle((Z7PurposePreset)p)];
+    }
+    self.presetPop = [self popup:presetTitles action:@selector(presetChanged:)];
+    self.presetPop.toolTip = @"按目标用途一键设定格式与清理策略；手动改动任一参数会转为「自定义」";
+
+    self.presetDetailLabel = [self label:@""];
+    self.presetDetailLabel.font = [NSFont systemFontOfSize:11];
+    self.presetDetailLabel.textColor = [NSColor tertiaryLabelColor];
+    self.presetDetailLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+
     // 格式
     // tar.* 是组合格式（tar + 单流外层），官方 7zz 无法一步生成，本移植自己做两段式。
     // 列表里必须与引擎 CanonicalFormatName / IsComposedTarFormat 认得的写法一致。
@@ -1583,7 +1643,7 @@ static NSImage *FileIcon(NSString *name, BOOL isDir, BOOL isLink)
                                    @"tar.gz", @"tar.bz2", @"tar.xz", @"tar.zst",
                                    @"xz", @"gz", @"bz2", @"zstd", @"lz4", @"br",
                                    @"lzip", @"snappy"]
-                          action:@selector(formatChanged:)];
+                          action:@selector(formatChangedByUser:)];
 
     self.levelSlider = [[NSSlider alloc] initWithFrame:NSZeroRect];
     self.levelSlider.translatesAutoresizingMaskIntoConstraints = NO;
@@ -1838,6 +1898,20 @@ static NSImage *FileIcon(NSString *name, BOOL isDir, BOOL isLink)
     done.controlSize = NSControlSizeSmall;
     done.font = [NSFont systemFontOfSize:11];
 
+    // ── 用途预设（面板第一行）────────────────────────────────────
+    NSTextField *purposeCap = [self label:@"用途"];
+    purposeCap.font = [NSFont systemFontOfSize:12];
+    purposeCap.textColor = [NSColor tertiaryLabelColor];
+
+    [self.presetPop.widthAnchor constraintEqualToConstant:224].active = YES;
+    [self.presetPop.heightAnchor constraintEqualToConstant:24].active = YES;
+
+    NSStackView *purposeRow = [NSStackView stackViewWithViews:@[purposeCap, self.presetPop]];
+    purposeRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    purposeRow.alignment = NSLayoutAttributeCenterY;
+    purposeRow.spacing = 8;
+    purposeRow.translatesAutoresizingMaskIntoConstraints = NO;
+
     // ── 压缩方式（滑杆 + 刻度文字）────────────────────────────────
     NSTextField *cap = [self label:@"压缩方式："];
     cap.font = [NSFont systemFontOfSize:13];
@@ -1953,7 +2027,8 @@ static NSImage *FileIcon(NSString *name, BOOL isDir, BOOL isLink)
     advBox.hidden = YES;
     self.advancedZeroHeight = [advBox.heightAnchor constraintEqualToConstant:0];
 
-    for (NSView *v in @[head, fmtCap, self.formatPop, done, capRow, self.levelSlider,
+    for (NSView *v in @[head, fmtCap, self.formatPop, done, purposeRow,
+                        self.presetDetailLabel, capRow, self.levelSlider,
                         ticks, card, self.advancedToggle, advBox]) {
         [box addSubview:v];
     }
@@ -1971,9 +2046,16 @@ static NSImage *FileIcon(NSString *name, BOOL isDir, BOOL isLink)
         [fmtCap.trailingAnchor constraintEqualToAnchor:self.formatPop.leadingAnchor constant:-6],
         [fmtCap.centerYAnchor constraintEqualToAnchor:head.centerYAnchor],
 
+        // 用途预设：头部下方整行，下面跟一行说明
+        [purposeRow.leadingAnchor constraintEqualToAnchor:box.leadingAnchor constant:PAD],
+        [purposeRow.topAnchor constraintEqualToAnchor:head.bottomAnchor constant:10],
+        [self.presetDetailLabel.leadingAnchor constraintEqualToAnchor:box.leadingAnchor constant:PAD],
+        [self.presetDetailLabel.trailingAnchor constraintEqualToAnchor:box.trailingAnchor constant:-PAD],
+        [self.presetDetailLabel.topAnchor constraintEqualToAnchor:purposeRow.bottomAnchor constant:2],
+
         // 压缩方式
         [capRow.leadingAnchor constraintEqualToAnchor:box.leadingAnchor constant:PAD],
-        [capRow.topAnchor constraintEqualToAnchor:head.bottomAnchor constant:12],
+        [capRow.topAnchor constraintEqualToAnchor:self.presetDetailLabel.bottomAnchor constant:10],
         [self.levelSlider.leadingAnchor constraintEqualToAnchor:box.leadingAnchor constant:PAD],
         [self.levelSlider.trailingAnchor constraintEqualToAnchor:box.trailingAnchor constant:-PAD],
         [self.levelSlider.topAnchor constraintEqualToAnchor:capRow.bottomAnchor constant:8],
@@ -2215,6 +2297,8 @@ static NSImage *FileIcon(NSString *name, BOOL isDir, BOOL isLink)
 /// 哪个开关被拨动都只影响摘要与联动禁用态，真正的取值在 currentOptions 里读。
 - (void)optionsFlagChanged:(id)s
 {
+    // 「排除 Mac 资源文件」是用途预设的一部分，用户手动改它就说明预设已不适用。
+    if (s == self.excludeJunkCheck) [self markPresetCustom];
     // 「分别压缩每个文件」与「排除 Mac 资源文件」互不影响，仅刷新摘要。
     [self updateOptionsSummary];
 }
@@ -2326,6 +2410,16 @@ static void Z7SelectPopupTitle(NSPopUpButton *p, NSString *title)
 {
     NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
 
+    // 用途预设先恢复：它只是下拉的选中态与说明文字，背后那些具体参数紧随其后
+    // 逐项恢复。二者理论上应当自洽（预设与参数是同时写下去的），若用户手改过
+    // plist 导致不自洽，以具体参数为准——下拉显示会与实际生效值不符，但至少
+    // 不会悄悄改掉用户存下的格式。
+    NSInteger purpose = [d integerForKey:kZ7OptPurposeKey];
+    if (purpose < 0 || purpose > Z7PurposePresetCustom) purpose = Z7PurposePresetCustom;
+    self.purposePreset = (Z7PurposePreset)purpose;
+    [self.presetPop selectItemAtIndex:purpose];
+    self.presetDetailLabel.stringValue = Z7PurposePresetDetail(self.purposePreset);
+
     Z7SelectPopupTitle(self.formatPop,  [d stringForKey:kZ7OptFormatKey]);
 
     NSInteger tick = [d integerForKey:kZ7OptLevelKey];
@@ -2402,6 +2496,7 @@ static void Z7SelectPopupTitle(NSPopUpButton *p, NSString *title)
     [d setBool:(self.separateCheck.state == NSControlStateValueOn)      forKey:kZ7OptSeparateKey];
     [d setObject:(self.updateModePop.titleOfSelectedItem ?: @"跳过同名") forKey:kZ7OptUpdateModeKey];
     [d setBool:self.advancedExpanded forKey:kZ7OptAdvancedKey];
+    [d setInteger:self.purposePreset forKey:kZ7OptPurposeKey];
 
     // 刻意不持久化的两项：
     //   * 密码 —— 把明文口令写进 plist 是实打实的安全缺陷。需要「记住密码」的场景
@@ -2713,8 +2808,21 @@ static void Z7SelectPopupTitle(NSPopUpButton *p, NSString *title)
     self.cancelBtn.toolTip = @"停止当前任务（⌘.）";
     self.cancelBtn.hidden = YES;
 
+    // Flow：随选中内容变化的主动作。用系统紫而不是自绘胶囊——自绘要自己处理
+    // 深色模式、按下态、辅助功能描边，而 bezelColor 这几件事系统都做对了。
+    self.flowButton = [NSButton buttonWithTitle:@"" target:self action:@selector(doFlow:)];
+    self.flowButton.translatesAutoresizingMaskIntoConstraints = NO;
+    self.flowButton.bezelStyle = NSBezelStyleRounded;
+    self.flowButton.controlSize = NSControlSizeSmall;
+    self.flowButton.font = [NSFont systemFontOfSize:11 weight:NSFontWeightMedium];
+    self.flowButton.bezelColor = [NSColor systemPurpleColor];
+    self.flowButton.hidden = YES;
+    [self.flowButton setContentHuggingPriority:NSLayoutPriorityDefaultHigh
+                                forOrientation:NSLayoutConstraintOrientationHorizontal];
+
     NSStackView *row = [NSStackView stackViewWithViews:@[self.statusLabel, self.summaryLabel,
-                                                         self.progress, self.cancelBtn]];
+                                                         self.flowButton, self.progress,
+                                                         self.cancelBtn]];
     row.orientation = NSUserInterfaceLayoutOrientationHorizontal;
     row.alignment = NSLayoutAttributeCenterY;
     row.distribution = NSStackViewDistributionFill;
@@ -2806,6 +2914,162 @@ static void Z7SelectPopupTitle(NSPopUpButton *p, NSString *title)
     // 固定布局：自定义会让同一个按钮实例被插入两次，而自定义视图无法分身。
     tb.allowsUserCustomization = NO;
     self.toolbar = tb;
+}
+
+#pragma mark 悬浮预览
+
+- (void)buildHoverPreview
+{
+    Z7HoverPreviewPanel *panel = [[Z7HoverPreviewPanel alloc] init];
+    __weak MainViewController *weakSelf = self;
+    self.hoverPreview = [[Z7HoverPreviewController alloc]
+        initWithPresenter:panel
+                 provider:^NSData *(uint32_t index, NSUInteger maxBytes, BOOL *tooLarge) {
+        MainViewController *me = weakSelf;
+        if (!me) return nil;
+        // 有任务在跑时绝不插队：引擎调用是全局串行的，悬停取数会和正在解压/压缩的
+        // 任务抢锁，用户看到的就是进度条停住。悬停是增强功能，不该影响主线。
+        if (me.current) return nil;
+        Z7Archive *arc = me.hoverArchive;
+        if (!arc) return nil;
+
+        NSLock *lock = Z7EngineLock();
+        // tryLock 而不是 lock：宁可不弹，也不排在一整包解压后面十分钟才弹出来。
+        if (![lock tryLock]) return nil;
+        NSError *err = nil;
+        NSData *data = [arc extractItemAtIndex:index
+                                      maxBytes:maxBytes
+                                      tooLarge:tooLarge
+                                      callback:nil
+                                         error:&err];
+        [lock unlock];
+        return data;
+    }];
+    self.outline.hoverDelegate = self;
+}
+
+- (void)outline:(NSOutlineView *)outline hoverRow:(NSInteger)row atScreenPoint:(NSPoint)point
+{
+    if (row < 0 || self.current || !self.archivePath.length) {
+        [self.hoverPreview endHover];
+        return;
+    }
+    Z7Node *n = [self.outline itemAtRow:row];
+    if (!n || n.isDirectory || n.index == UINT32_MAX) {
+        [self.hoverPreview endHover];
+        return;
+    }
+
+    Z7HoverTarget t;
+    t.index = n.index;
+    t.isDirectory = n.isDirectory;
+    t.valid = YES;
+
+    NSString *detail = [NSString stringWithFormat:@"%@ · %@",
+                        HumanSize(n.size, n.hasSize, NO), DateText(n.modified)];
+    [self.hoverPreview hoverTarget:t name:n.name detail:detail row:row atPoint:point];
+}
+
+- (void)outlineDidEndHover:(NSOutlineView *)outline
+{
+    [self.hoverPreview endHover];
+}
+
+- (void)viewDidAppear
+{
+    [super viewDidAppear];
+    // NSTrackingArea 的 mouseMoved 只有在窗口接受鼠标移动事件时才会投递；
+    // 这一条不设，悬停永远不会触发，而且没有任何报错。
+    self.view.window.acceptsMouseMovedEvents = YES;
+}
+
+#pragma mark Flow 情境操作
+
+/// 把当前选中翻译成 Flow 的判定输入。
+- (NSArray<Z7FlowItem *> *)flowItemsForSelection
+{
+    NSArray<Z7Node *> *sel = [self selectedNodes];
+    NSMutableArray<Z7FlowItem *> *items = [NSMutableArray arrayWithCapacity:sel.count];
+    for (Z7Node *n in sel) {
+        if (n.index == UINT32_MAX) continue;
+        [items addObject:[Z7FlowItem itemWithName:n.name
+                                            path:n.path
+                                           index:n.index
+                                     isDirectory:n.isDirectory]];
+    }
+    return items;
+}
+
+- (void)updateFlowButton
+{
+    const Z7FlowActionKind kind = self.current ? Z7FlowActionNone
+                                               : Z7FlowDecide([self flowItemsForSelection]);
+    self.flowAction = kind;
+    if (kind == Z7FlowActionNone) {
+        self.flowButton.hidden = YES;
+        return;
+    }
+
+    self.flowButton.title = Z7FlowActionTitle(kind);
+    NSImage *icon = [NSImage imageWithSystemSymbolName:Z7FlowActionSymbol(kind)
+                              accessibilityDescription:nil];
+    self.flowButton.image = icon;
+    self.flowButton.imagePosition = NSImageLeading;
+    self.flowButton.hidden = NO;
+    self.flowButton.toolTip = Z7FlowActionTitle(kind);
+}
+
+- (void)doFlow:(id)s
+{
+    switch (self.flowAction) {
+        case Z7FlowActionInstallApp:         [self installSelectedApplication]; break;
+        case Z7FlowActionInstallFont:        [self installSelectedFont]; break;
+        case Z7FlowActionOpenWithDefaultApp: [self openSelectionExternally]; break;
+        case Z7FlowActionExtractAll:         [self doExtract:nil]; break;
+        case Z7FlowActionExtract:            [self doExtractSelection:nil]; break;
+        case Z7FlowActionNone:               break;
+    }
+}
+
+#pragma mark 用途预设
+
+- (void)presetChanged:(id)s
+{
+    const NSInteger idx = self.presetPop.indexOfSelectedItem;
+    if (idx < 0 || idx > Z7PurposePresetCustom) return;
+
+    self.purposePreset = (Z7PurposePreset)idx;
+
+    if (idx == Z7PurposePresetCustom) {
+        // 「自定义」只是状态，不动任何参数。
+        self.presetDetailLabel.stringValue = Z7PurposePresetDetail(Z7PurposePresetCustom);
+        [self saveCompressionOptions];
+        return;
+    }
+
+    [self applyPurposePresetToControls:self.purposePreset];
+    [self saveCompressionOptions];
+}
+
+- (void)applyPurposePresetToControls:(Z7PurposePreset)preset
+{
+    Z7CompressionOptions *o = [[Z7CompressionOptions alloc] init];
+    Z7PurposePresetApply(preset, o);
+
+    if (o.format.length) [self.formatPop selectItemWithTitle:o.format];
+    self.levelSlider.integerValue = TickForLevel(o.level);
+    self.levelLabel.stringValue = LevelNameForTick(self.levelSlider.integerValue);
+
+    // 方法为空表示「自动」。
+    if (o.method.length) [self.methodPop selectItemWithTitle:o.method];
+    else [self.methodPop selectItemWithTitle:@"自动"];
+
+    self.solidCheck.state = o.solid ? NSControlStateValueOn : NSControlStateValueOff;
+    self.excludeJunkCheck.state = o.excludeMacJunk ? NSControlStateValueOn : NSControlStateValueOff;
+
+    self.presetDetailLabel.stringValue = Z7PurposePresetDetail(preset);
+    // 格式变了，方法/字典/固实/分卷的可用性要跟着重算。
+    [self formatChanged:nil];
 }
 
 - (NSArray<NSToolbarItemIdentifier> *)toolbarDefaultItemIdentifiers:(NSToolbar *)tb
@@ -2905,6 +3169,23 @@ static void Z7SelectPopupTitle(NSPopUpButton *p, NSString *title)
 
 - (NSString *)selectedFormat { return self.formatPop.titleOfSelectedItem ?: @"7z"; }
 
+/// 用户从下拉里改格式。与 formatChanged: 分开，是因为后者也会被预设应用与
+/// 启动初始化以编程方式调用——那些场合不该把预设标成「自定义」。
+- (void)formatChangedByUser:(id)s
+{
+    [self markPresetCustom];
+    [self formatChanged:s];
+}
+
+- (void)markPresetCustom
+{
+    if (self.purposePreset == Z7PurposePresetCustom) return;
+    self.purposePreset = Z7PurposePresetCustom;
+    [self.presetPop selectItemAtIndex:Z7PurposePresetCustom];
+    self.presetDetailLabel.stringValue = Z7PurposePresetDetail(Z7PurposePresetCustom);
+    [self saveCompressionOptions];
+}
+
 - (void)formatChanged:(id)s
 {
     // 不同格式支持的方法不同：zip/tar 走 Deflate 系列，gz/bz2/xz 只有单流。
@@ -2946,12 +3227,14 @@ static void Z7SelectPopupTitle(NSPopUpButton *p, NSString *title)
 
 - (void)levelChanged:(id)s
 {
+    [self markPresetCustom];
     self.levelLabel.stringValue = LevelNameForTick(self.levelSlider.integerValue);
     [self updateOptionsSummary];
 }
 
 - (void)methodChanged:(id)s
 {
+    [self markPresetCustom];
     NSString *m = self.methodPop.titleOfSelectedItem;
     BOOL advanced = ([m isEqualToString:@"LZMA2"] || [m isEqualToString:@"LZMA"] || [m isEqualToString:@"PPMd"]);
     self.dictPop.enabled = advanced;
@@ -2963,6 +3246,7 @@ static void Z7SelectPopupTitle(NSPopUpButton *p, NSString *title)
 
 - (void)solidChanged:(id)s
 {
+    [self markPresetCustom];
     self.solidBlockPop.enabled = (self.solidCheck.state == NSControlStateValueOn);
     [self updateOptionsSummary];
 }
@@ -3255,6 +3539,8 @@ static const NSUInteger kZ7LogCharLimit = 200000;
     // 启动后标题栏会停在旧内容上，一直等到第一个进度回调到达才更新。
     self.subtitlePercent = NSNotFound;
     [self updateArchiveChrome];
+    // 任务期间 Flow 会让位：此时点「解压所选」只会得到「已有任务在执行」的提示音。
+    [self updateFlowButton];
 }
 
 - (BOOL)validateMenuItem:(NSMenuItem *)item
@@ -3458,6 +3744,11 @@ static const NSUInteger kZ7LogCharLimit = 200000;
 {
     if (!path.length) { if (then) then(NO); return; }
 
+    // 换归档：先收掉浮窗与旧句柄。否则在新树建好之前，指针扫过列表会拿到
+    // 上一个归档的内容（索引属于旧归档，取出来的是完全无关的文件）。
+    [self.hoverPreview dismiss];
+    self.hoverArchive = nil;
+
     // 打开用的密码只存在这个字段里，与「压缩选项」的加密口令分开：前者是本次
     // 会话的临时凭据（§8.2 不落盘、用完即清），后者是新建归档时的口令。
     self.openPassword = password;
@@ -3557,6 +3848,8 @@ static const NSUInteger kZ7LogCharLimit = 200000;
             if (me.contentGeneration != gen) return;   // 已有更新的一次打开，丢弃本次
             me.roots = tree;
             me.displayRoots = tree;
+            // 悬停取数用这份句柄。建树用的就是它，索引与 Z7Node.index 同源。
+            me.hoverArchive = archive;
             [me.outline reloadData];
             [me.outline expandItem:nil expandChildren:NO];
             [me setControlsEnabled:YES];
@@ -3772,6 +4065,169 @@ static const NSUInteger kZ7LogCharLimit = 200000;
     }];
 }
 
+#pragma mark Flow 动作实现
+
+/// 解出单个条目到临时目录，成功后回调产物路径。
+///
+/// 与 doPreview 的取用方式保持一致：引擎按条目在归档内的**完整路径**落盘，
+/// 所以先按 n.path 找，找不到再退回 basename（有些工具会把路径前缀剥掉）。
+- (void)extractNodeToTemp:(Z7Node *)n then:(void (^)(NSString *path))then
+{
+    if (!n || n.index == UINT32_MAX) return;
+    NSString *tmp = [[Z7TempRegistry shared] newFileURLForName:
+                     [NSString stringWithFormat:@"%u_%@", n.index, n.name]];
+    if (!tmp) return;
+
+    Z7Task *t = [[Z7Task alloc] init];
+    t.kind = Z7TaskKindExtract;
+    t.title = [NSString stringWithFormat:@"正在准备 %@", n.name];
+    t.archivePath = self.archivePath;
+    t.indices = @[@(n.index)];
+    t.destDir = [tmp stringByDeletingLastPathComponent];
+    Z7CompressionOptions *opts = [self currentOptions];
+    opts.password = [self archivePassword];
+    t.options = opts;
+
+    __weak MainViewController *weakSelf = self;
+    [self runTask:t after:^(BOOL ok, NSError *error) {
+        MainViewController *me = weakSelf;
+        if (!me) return;
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSString *produced = [t.destDir stringByAppendingPathComponent:n.path];
+        if (![fm fileExistsAtPath:produced]) {
+            NSString *byName = [t.destDir stringByAppendingPathComponent:n.name];
+            if ([fm fileExistsAtPath:byName]) produced = byName;
+        }
+        if (!ok || ![fm fileExistsAtPath:produced]) {
+            [me showStatus:[NSString stringWithFormat:@"解出失败：%@",
+                            error.localizedDescription ?: @"无法提取条目"]];
+            return;
+        }
+        if (then) then(produced);
+    }];
+}
+
+/// 用系统默认应用打开选中的条目。先解到临时目录再交给 LaunchServices：
+/// 归档内的条目没有真实路径，不落一份临时文件就无法交给外部应用。
+- (void)openSelectionExternally
+{
+    Z7Node *n = [self selectedNodes].firstObject;
+    if (!n) return;
+    [self extractNodeToTemp:n then:^(NSString *path) {
+        NSURL *u = [NSURL fileURLWithPath:path];
+        if ([[NSWorkspace sharedWorkspace] openURL:u]) {
+            [self showStatus:[NSString stringWithFormat:@"已用默认应用打开 %@", n.name]];
+        } else {
+            [self showStatus:[NSString stringWithFormat:@"没有可打开「%@」的应用", n.name]];
+        }
+    }];
+}
+
+/// 安装字体：复制到 ~/Library/Fonts。这是用户级字体目录，不需要管理员权限，
+/// 也不改动系统字体库。
+- (void)installSelectedFont
+{
+    Z7Node *n = [self selectedNodes].firstObject;
+    if (!n) return;
+    [self extractNodeToTemp:n then:^(NSString *path) {
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSString *dir = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Fonts"];
+        NSError *e = nil;
+        if (![fm createDirectoryAtPath:dir withIntermediateDirectories:YES
+                            attributes:nil error:&e]) {
+            [self showStatus:[NSString stringWithFormat:@"无法创建字体目录：%@", e.localizedDescription]];
+            return;
+        }
+        NSString *dest = [dir stringByAppendingPathComponent:path.lastPathComponent];
+        // 同名视为更新：用户主动点「安装字体」时，覆盖旧版本正是他要的结果。
+        if ([fm fileExistsAtPath:dest]) [fm removeItemAtPath:dest error:NULL];
+        if ([fm copyItemAtPath:path toPath:dest error:&e]) {
+            [self showStatus:[NSString stringWithFormat:@"已安装字体 %@", path.lastPathComponent]];
+            [self appendLog:[NSString stringWithFormat:@"字体已安装到 %@\n", dest]];
+        } else {
+            [self showStatus:[NSString stringWithFormat:@"安装字体失败：%@", e.localizedDescription]];
+        }
+    }];
+}
+
+/// 安装 .app 到「应用程序」。
+///
+/// 不做权限提升：/Applications 对管理员用户可写，普通用户会收到明确的失败提示，
+/// 而不是弹一个系统密码框去要 root——为一个可选的便利动作索要管理员权限，
+/// 与「本地优先、最小权限」的定位不符。
+- (void)installSelectedApplication
+{
+    Z7Node *n = [self selectedNodes].firstObject;
+    if (!n || !n.isDirectory) return;
+
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    const BOOL stripQuarantine = [d boolForKey:kZ7QuickInstallKey];
+
+    NSAlert *a = [[NSAlert alloc] init];
+    a.messageText = [NSString stringWithFormat:@"安装「%@」？", n.name];
+    a.informativeText = stripQuarantine
+        ? @"将复制到「应用程序」文件夹，并移除 com.apple.quarantine 隔离属性"
+          @"（只移除隔离标记，不修改代码签名、不绕过公证校验）。"
+        : @"将复制到「应用程序」文件夹。来源不明的应用首次打开时，"
+          @"系统仍可能要求你在「系统设置 › 隐私与安全性」中确认。";
+    [a addButtonWithTitle:@"安装"];
+    [a addButtonWithTitle:@"取消"];
+    if ([a runModal] != NSAlertFirstButtonReturn) return;
+
+    [self extractNodeToTemp:n then:^(NSString *path) {
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSString *dest = [@"/Applications" stringByAppendingPathComponent:path.lastPathComponent];
+        NSError *e = nil;
+
+        if ([fm fileExistsAtPath:dest]) {
+            NSAlert *warn = [[NSAlert alloc] init];
+            warn.messageText = @"已存在同名应用";
+            warn.informativeText = [NSString stringWithFormat:
+                @"「%@」已经在「应用程序」里。请先自行决定是否替换，本应用不会覆盖已安装的软件。",
+                path.lastPathComponent];
+            [warn addButtonWithTitle:@"在访达中显示"];
+            [warn addButtonWithTitle:@"取消"];
+            if ([warn runModal] == NSAlertFirstButtonReturn) {
+                [[NSWorkspace sharedWorkspace] selectFile:dest inFileViewerRootedAtPath:@"/Applications"];
+            }
+            return;
+        }
+
+        // 先拷到同盘临时名再原子改名：中途失败不会在 /Applications 留下半个 .app，
+        // 那种残骸既不能运行、也不会被「应用程序」文件夹的图标视图识别成应用。
+        NSString *staging = [dest stringByAppendingString:@".installing"];
+        [fm removeItemAtPath:staging error:NULL];
+        if (![fm copyItemAtPath:path toPath:staging error:&e]) {
+            NSAlert *fail = [[NSAlert alloc] init];
+            fail.messageText = @"无法写入「应用程序」";
+            fail.informativeText = [NSString stringWithFormat:
+                @"%@\n\n可以把应用拖到「应用程序」，或联系管理员处理权限。", e.localizedDescription];
+            [fail addButtonWithTitle:@"好"];
+            [fail runModal];
+            return;
+        }
+        if (![fm moveItemAtPath:staging toPath:dest error:&e]) {
+            [fm removeItemAtPath:staging error:NULL];
+            [self showStatus:[NSString stringWithFormat:@"安装失败：%@", e.localizedDescription]];
+            return;
+        }
+
+        if (stripQuarantine) {
+            // 只处理包根这一处：下载来的 .app 隔离属性就打在包根上，逐文件递归
+            // 既慢又可能误伤包内本来就带签名的资源。
+            const char *p = dest.fileSystemRepresentation;
+            if (p && removexattr(p, "com.apple.quarantine", 0) != 0 && errno != ENOATTR) {
+                [self appendLog:[NSString stringWithFormat:
+                    @"已安装，但移除隔离属性失败（errno %d），首次打开可能仍需确认。\n", errno]];
+            }
+        }
+
+        [self showStatus:[NSString stringWithFormat:@"已安装 %@", path.lastPathComponent]];
+        [self appendLog:[NSString stringWithFormat:@"应用已安装到 %@\n", dest]];
+        [[NSWorkspace sharedWorkspace] selectFile:dest inFileViewerRootedAtPath:@"/Applications"];
+    }];
+}
+
 - (void)doTest:(id)s
 {
     if (!self.archivePath) return;
@@ -3960,6 +4416,58 @@ static NSString *UniqueArchivePath(NSString *dir, NSString *base, NSString *ext)
         return;
     }
 
+    // 「Windows 用户」预设的承诺不只是换成 zip：还要保证收件人那边文件名是对的。
+    // 体检放在选保存位置之前——否则用户先挑好了路径、填好了名字，最后一刻才被
+    // 告知文件名有问题，那个保存对话框等于白填。
+    if (self.purposePreset != Z7PurposePresetWindows) {
+        [self beginCompressURLs:urls];
+        return;
+    }
+
+    __weak MainViewController *weakSelf = self;
+    [self.workQueue addOperationWithBlock:^{
+        BOOL truncated = NO;
+        // 上限 2 万项：再大的树扫下去要好几秒，而「有没有乱码文件名」这件事
+        // 在一万项以内就已经能给出结论了。
+        NSArray<NSString *> *issues = Z7WindowsScanURLs(urls, 20000, &truncated);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            MainViewController *me = weakSelf;
+            if (!me) return;
+
+            if (!issues.count) { [me beginCompressURLs:urls]; return; }
+
+            NSAlert *a = [[NSAlert alloc] init];
+            a.messageText = [NSString stringWithFormat:@"有 %lu 个文件名在 Windows 上会出问题",
+                             (unsigned long)issues.count];
+            NSMutableString *text = [NSMutableString string];
+            NSUInteger shown = MIN(issues.count, (NSUInteger)6);
+            for (NSUInteger i = 0; i < shown; i++) {
+                if (i) [text appendString:@"\n\n"];
+                [text appendString:issues[i]];
+            }
+            if (issues.count > shown) {
+                [text appendFormat:@"\n\n另有 %lu 项未列出。",
+                 (unsigned long)(issues.count - shown)];
+            }
+            if (truncated) {
+                [text appendString:@"\n（文件太多，只检查了前 2 万项。）"];
+            }
+            [text appendString:@"\n\n压缩包仍可创建，但收件人可能看到乱码、被截断，"
+                               @"或解压失败。"];
+            a.informativeText = text;
+            [a addButtonWithTitle:@"仍然压缩"];
+            [a addButtonWithTitle:@"取消"];
+            if ([a runModal] == NSAlertFirstButtonReturn) {
+                [me beginCompressURLs:urls];
+            }
+        });
+    }];
+}
+
+/// 真正开始建包。从 compressURLs: 拆出来，只为了让「Windows 文件名体检」
+/// 能在前面插一段异步检查而不必把整段流程缩进到回调里。
+- (void)beginCompressURLs:(NSArray<NSURL *> *)urls
+{
     NSString *fmt = [self selectedFormat];
     Z7CompressionOptions *opts = [self currentOptions];
     BOOL separate = (self.separateCheck.state == NSControlStateValueOn);
@@ -4123,6 +4631,7 @@ static NSString *UniqueArchivePath(NSString *dir, NSString *base, NSString *ext)
 - (void)outlineViewSelectionDidChange:(NSNotification *)note
 {
     [self updateOptionsSummary];
+    [self updateFlowButton];
 }
 
 #pragma mark 拖入：把文件加入当前归档
@@ -4648,7 +5157,16 @@ static NSString *UniqueArchivePath(NSString *dir, NSString *base, NSString *ext)
 
 - (void)windowWillClose:(NSNotification *)n
 {
+    // 浮窗是独立的面板，不属于这个窗口，不显式收掉会留在屏幕上指向已关闭的归档。
+    [self.vc.hoverPreview dismiss];
     if (self.onClose) self.onClose(self);
+}
+
+/// 切到别的窗口/应用时立刻收起：浮窗内容属于「正在看的那个列表」，
+/// 窗口不再是 key 之后它就没有上下文了。
+- (void)windowDidResignKey:(NSNotification *)n
+{
+    [self.vc.hoverPreview dismiss];
 }
 
 /// 任务进行中关窗口，会让这个任务失去唯一的界面：进度看不见了，「停止」按钮也
@@ -4700,6 +5218,12 @@ static NSString *UniqueArchivePath(NSString *dir, NSString *base, NSString *ext)
     [appMenu addItem:[NSMenuItem separatorItem]];
     // ⌘, 是 macOS 上「打开设置」的固定位置，压缩选项属于这一类。
     [appMenu addItemWithTitle:L(@"压缩选项…") action:@selector(showOptions:) keyEquivalent:@","];
+    // Flow 的「安装应用」会读这个开关。默认关闭：移除隔离属性会削弱系统对
+    // 首次运行的审查，必须由用户自己决定，不能默认替他做。
+    NSMenuItem *quick = [appMenu addItemWithTitle:L(@"快速安装（安装应用时移除隔离属性）")
+                                           action:@selector(toggleQuickInstall:)
+                                    keyEquivalent:@""];
+    quick.target = self;
     [appMenu addItemWithTitle:L(@"致谢与许可…") action:@selector(showLicenses:) keyEquivalent:@""];
     [appMenu addItem:[NSMenuItem separatorItem]];
     [appMenu addItemWithTitle:L(@"服务") action:nil keyEquivalent:@""];
@@ -4906,12 +5430,20 @@ static NSString *UniqueArchivePath(NSString *dir, NSString *base, NSString *ext)
     [Z7AboutController showLicenses];
 }
 
+- (void)toggleQuickInstall:(id)s
+{
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    [d setBool:![d boolForKey:kZ7QuickInstallKey] forKey:kZ7QuickInstallKey];
+}
+
 - (void)applicationDidFinishLaunching:(NSNotification *)n
 {
     // 「压缩选项」各键的出厂值必须在**任何控制器被创建之前**注册好：
     // 第一个窗口的 loadView 就会读它们并铺进控件，注册晚了那一刻读到的全是 nil。
     // 放在本方法开头即满足——建窗口在下面 newWindowAndShow: 处才发生。
-    [[NSUserDefaults standardUserDefaults] registerDefaults:Z7CompressionPrefsDefaults()];
+    NSMutableDictionary *defaults = [Z7CompressionPrefsDefaults() mutableCopy];
+    defaults[kZ7QuickInstallKey] = @NO;
+    [[NSUserDefaults standardUserDefaults] registerDefaults:defaults];
 
     [self buildMenu];
     [self buildStatusItem];
@@ -4980,16 +5512,41 @@ static NSString *UniqueArchivePath(NSString *dir, NSString *base, NSString *ext)
 /// 在合适的窗口里打开一个归档：优先复用空窗口，否则新开一个。
 - (void)openArchive:(NSString *)path
 {
+    [self openArchive:path fromFinder:NO];
+}
+
+/// fromFinder 为 YES 时，**新建**的窗口落在指针旁边（ArcZip Mini 的第一步：
+/// 双击归档，窗口出现在你手指附近，而不是屏幕中央）。
+/// 复用已有的空窗口时不挪它——那是用户自己摆好的位置。
+- (void)openArchive:(NSString *)path fromFinder:(BOOL)fromFinder
+{
     if (!path.length) return;
-    Z7WindowController *wc = [self vacantWindowController] ?: [self newWindowAndShow:NO];
+    Z7WindowController *existing = [self vacantWindowController];
+    Z7WindowController *wc = existing ?: [self newWindowAndShow:NO];
+    if (fromFinder && !existing) [self placeWindowNearPointer:wc.window];
     [wc showWindow:nil];
     [wc.window makeKeyAndOrderFront:nil];
     [wc.vc openArchive:path];
 }
 
+- (void)placeWindowNearPointer:(NSWindow *)w
+{
+    if (!w) return;
+    const NSPoint p = [NSEvent mouseLocation];   // 屏幕坐标（原点左下）
+    NSScreen *screen = nil;
+    for (NSScreen *s in [NSScreen screens]) {
+        if (NSPointInRect(p, s.frame)) { screen = s; break; }
+    }
+    if (!screen) screen = [NSScreen mainScreen];
+
+    const NSRect r = Z7WindowFrameNearPoint(w.frame.size, p, screen.visibleFrame);
+    // display:NO —— 紧接着就要显示归档，此刻重绘一次纯属浪费。
+    [w setFrame:r display:NO];
+}
+
 - (void)openPathOnLaunch:(NSString *)path
 {
-    [self openArchive:path];
+    [self openArchive:path fromFinder:YES];
     [NSApp activateIgnoringOtherApps:YES];
 }
 
@@ -5004,7 +5561,7 @@ static NSString *UniqueArchivePath(NSString *dir, NSString *base, NSString *ext)
     // 更早的实现逐个遍历却只处理第一个（循环体里 break），于是从 Finder 选中多个
     // 归档拖到程序坞图标上时只有一个会被打开。多窗口下每个文件都有归宿，全部打开。
     for (NSURL *u in urls) {
-        if (u.isFileURL && u.path.length) [self openArchive:u.path];
+        if (u.isFileURL && u.path.length) [self openArchive:u.path fromFinder:YES];
     }
 }
 
@@ -5261,6 +5818,10 @@ static NSString *UniqueArchivePath(NSString *dir, NSString *base, NSString *ext)
 {
     if (item.action == @selector(toggleStatusItem:)) {
         item.state = self.statusItem ? NSControlStateValueOn : NSControlStateValueOff;
+    }
+    if (item.action == @selector(toggleQuickInstall:)) {
+        item.state = [[NSUserDefaults standardUserDefaults] boolForKey:kZ7QuickInstallKey]
+            ? NSControlStateValueOn : NSControlStateValueOff;
     }
     // 语言项靠 tag 认身份，勾选态现算（切换后到重启前，这里读的就是新值，
     // 用户看到的勾会先跳过去，与「已存待生效」的实际状态一致）。

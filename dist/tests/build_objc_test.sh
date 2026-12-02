@@ -38,6 +38,11 @@ build_arch() {
                     "$DIST/app-src/Z7ListContextMenu.m" \
                     "$DIST/app-src/Z7CompressionPrefs.m" \
                     "$DIST/app-src/Z7OutlineView.m" \
+                    "$DIST/app-src/Z7FileKind.m" \
+                    "$DIST/app-src/Z7Geometry.m" \
+                    "$DIST/app-src/Z7HoverPreview.m" \
+                    "$DIST/app-src/Z7Flow.m" \
+                    "$DIST/app-src/Z7PurposePresets.m" \
           "$LIB/lib7zbridgeobjc.a" "$LIB/lib7zbridge.a" \
           $EXT_CODEC_LIBS \
           -L"$LIB" -l7z -lc++ \
