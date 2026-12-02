@@ -43,6 +43,12 @@ build_arch() {
                     "$DIST/app-src/Z7HoverPreview.m" \
                     "$DIST/app-src/Z7Flow.m" \
                     "$DIST/app-src/Z7PurposePresets.m" \
+                    "$DIST/app-src/Z7Theme.m" \
+                    "$DIST/app-src/Z7Keychain.m" \
+                    "$DIST/app-src/Z7Install.m" \
+                    "$DIST/app-src/Z7Temp.m" \
+                    "$DIST/app-src/Z7MiniWindow.m" \
+                    "$DIST/app-src/Z7IconItem.m" \
           "$LIB/lib7zbridgeobjc.a" "$LIB/lib7zbridge.a" \
           $EXT_CODEC_LIBS \
           -L"$LIB" -l7z -lc++ \

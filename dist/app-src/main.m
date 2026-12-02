@@ -46,6 +46,11 @@
 #import "Z7HoverPreview.h"
 #import "Z7Flow.h"
 #import "Z7PurposePresets.h"
+#import "Z7Keychain.h"
+#import "Z7Theme.h"
+#import "Z7MiniWindow.h"
+#import "Z7Temp.h"
+#import "Z7IconItem.h"
 
 // 界面文案的本地化入口。
 //
@@ -231,130 +236,9 @@ static void Z7ClearRecentPaths(void)
 /// 服务名与 App 标识一致，账户名取归档的标准化路径。注意 ad-hoc 签名没有固定的
 /// 团队标识，重新构建后首次读取会由系统询问一次授权（点「始终允许」后不再打扰）；
 /// 换成 Developer ID 正式签名即可消除该提示。
-static NSString *const Z7KeychainService = @"org.7-zip.macos";
-
-static NSMutableDictionary *Z7KeychainQuery(NSString *archivePath)
-{
-    return [@{(id)kSecClass: (id)kSecClassGenericPassword,
-              (id)kSecAttrService: Z7KeychainService,
-              (id)kSecAttrAccount: [archivePath stringByStandardizingPath]} mutableCopy];
-}
-
-/// 取回该归档记住的密码；没有、读取失败或为空都返回 nil。
-static NSString *Z7KeychainLoadPassword(NSString *archivePath)
-{
-    if (!archivePath.length) return nil;
-    NSMutableDictionary *q = Z7KeychainQuery(archivePath);
-    q[(id)kSecReturnData] = @YES;
-    q[(id)kSecMatchLimit] = (id)kSecMatchLimitOne;
-    CFTypeRef out = NULL;
-    if (SecItemCopyMatching((__bridge CFDictionaryRef)q, &out) != errSecSuccess || !out) {
-        return nil;
-    }
-    NSString *pw = [[NSString alloc] initWithData:(__bridge_transfer NSData *)out
-                                         encoding:NSUTF8StringEncoding];
-    return pw.length ? pw : nil;
-}
-
-/// 记住该归档的密码。同一条目先删后加，避免 errSecDuplicateItem。
-static BOOL Z7KeychainStorePassword(NSString *archivePath, NSString *password)
-{
-    if (!archivePath.length || !password.length) return NO;
-    SecItemDelete((__bridge CFDictionaryRef)Z7KeychainQuery(archivePath));
-    NSMutableDictionary *add = Z7KeychainQuery(archivePath);
-    add[(id)kSecValueData] = [password dataUsingEncoding:NSUTF8StringEncoding];
-    add[(id)kSecAttrLabel] = [NSString stringWithFormat:@"7-Zip 归档密码（%@）",
-                              archivePath.lastPathComponent ?: archivePath];
-    return SecItemAdd((__bridge CFDictionaryRef)add, NULL) == errSecSuccess;
-}
-
-/// 忘掉该归档的密码（用户取消勾选，或记住的密码被证实无效时）。
-static void Z7KeychainForgetPassword(NSString *archivePath)
-{
-    if (!archivePath.length) return;
-    SecItemDelete((__bridge CFDictionaryRef)Z7KeychainQuery(archivePath));
-}
-
-#pragma mark - 临时文件登记表（技术方案 §8.2：SIGTERM 清理）
-
-/// 登记进程内所有临时产物（预览解包目录、拖出中间文件、删除重建的中间目录），
-/// 正常退出与收到 SIGTERM/SIGINT 时统一清理，避免留下半成品或敏感明文。
-@interface Z7TempRegistry : NSObject
-@property (nonatomic, strong) NSMutableArray<NSString *> *paths;
-@property (nonatomic, strong) NSLock *lock;
-+ (instancetype)shared;
-- (NSString *)newDirectoryWithPrefix:(NSString *)prefix error:(NSError **)error;
-- (NSString *)newFileURLForName:(NSString *)name;
-- (void)discardPath:(NSString *)p;
-- (void)cleanupAll;
-@end
-
-static Z7TempRegistry *gTempRegistry = nil;
-
-@implementation Z7TempRegistry
-
-+ (instancetype)shared
-{
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        gTempRegistry = [[Z7TempRegistry alloc] init];
-        gTempRegistry.paths = [NSMutableArray array];
-        gTempRegistry.lock = [[NSLock alloc] init];
-    });
-    return gTempRegistry;
-}
-
-- (NSString *)newDirectoryWithPrefix:(NSString *)prefix error:(NSError **)error
-{
-    NSString *base = NSTemporaryDirectory();
-    NSString *tpl = [base stringByAppendingPathComponent:
-                     [NSString stringWithFormat:@"%@.XXXXXX", prefix]];
-    NSMutableData *buf = [[tpl dataUsingEncoding:NSUTF8StringEncoding] mutableCopy];
-    [buf appendBytes:"\0" length:1];
-    char *out = mkdtemp((char *)buf.bytes);
-    if (!out) {
-        if (error) {
-            *error = [NSError errorWithDomain:Z7ErrorDomain code:-1 userInfo:
-                      @{NSLocalizedDescriptionKey: @"无法创建临时目录"}];
-        }
-        return nil;
-    }
-    NSString *dir = [NSString stringWithUTF8String:out];
-    [self.lock lock];
-    [self.paths addObject:dir];
-    [self.lock unlock];
-    return dir;
-}
-
-- (NSString *)newFileURLForName:(NSString *)name
-{
-    NSString *dir = [self newDirectoryWithPrefix:@"z7preview" error:NULL];
-    if (!dir) return nil;
-    return [dir stringByAppendingPathComponent:name];
-}
-
-- (void)discardPath:(NSString *)p
-{
-    if (!p.length) return;
-    [self.lock lock];
-    [self.paths removeObject:p];
-    [self.lock unlock];
-    [[NSFileManager defaultManager] removeItemAtPath:p error:NULL];
-}
-
-- (void)cleanupAll
-{
-    [self.lock lock];
-    NSArray *copy = [self.paths copy];
-    [self.paths removeAllObjects];
-    [self.lock unlock];
-    NSFileManager *fm = [NSFileManager defaultManager];
-    for (NSString *p in copy) {
-        [fm removeItemAtPath:p error:NULL];
-    }
-}
-
-@end
+///
+/// 实现已搬到 Z7Keychain.{h,m}：Mini 浮层与完整工作区都要用同一份，两处各存一份
+/// 会导致「小窗记住了密码、放大后又要输一遍」。
 
 static void Z7SignalHandler(int sig)
 {
@@ -1225,6 +1109,13 @@ static NSImage *FileIcon(NSString *name, BOOL isDir, BOOL isLink)
 
 #pragma mark - 主控制器
 
+/// 工作区的三种浏览方式。数值会写进 defaults，**不要重排**。
+typedef NS_ENUM(NSInteger, Z7WorkspaceView) {
+    Z7WorkspaceViewIcons = 0,
+    Z7WorkspaceViewList = 1,
+    Z7WorkspaceViewColumns = 2,
+};
+
 @interface MainViewController : NSViewController
     <NSOutlineViewDataSource, NSOutlineViewDelegate, DropViewDelegate,
      Z7OutlineKeyDelegate, NSFilePromiseProviderDelegate,
@@ -1236,10 +1127,15 @@ static NSImage *FileIcon(NSString *name, BOOL isDir, BOOL isLink)
 
 /// 供窗口管理器投递归档（多窗口下由它决定落到哪个窗口）。
 - (void)openArchive:(NSString *)path;
+/// 定位到归档内的某个目录（Mini 放大时继承当前目录）。
+- (void)browseToPath:(NSString *)path;
+
 /// 打开归档，成功后再执行后续动作（Finder 服务「用 7-Zip 解压」用）。
 - (void)openArchive:(NSString *)path thenRun:(void (^)(BOOL ok))then;
 /// 供 Finder 服务与拖放使用。
 - (void)compressURLs:(NSArray<NSURL *> *)urls;
+/// 定位到归档内的某个目录（Mini 放大时继承当前目录）。
+- (void)browseToPath:(NSString *)path;
 /// 供程序坞菜单使用——菜单弹出时不一定有 key window，无法靠响应链派发。
 - (void)doOpen:(id)sender;
 - (void)doCompressPick:(id)sender;
@@ -1341,8 +1237,31 @@ static NSImage *FileIcon(NSString *name, BOOL isDir, BOOL isLink)
 /// nonatomic 的强引用在这样的跨线程读写下来回 retain/release 会踩到悬垂指针。
 @property (atomic, strong) Z7Archive *hoverArchive;
 
+// 工作区外观（ArcZip 式）：面包屑 + 三视图 + 右侧详情 + 底部动作条。
+// 三视图共享同一个「当前目录」状态，切换视图不改变用户所在位置。
+@property (nonatomic, strong) Z7BreadcrumbBar *crumbBar;
+@property (nonatomic, strong) NSScrollView *iconScroll;
+@property (nonatomic, strong) NSCollectionView *iconView;
+@property (nonatomic, strong) NSBrowser *browser;
+@property (nonatomic, strong) Z7DetailPane *detailPane;
+@property (nonatomic, strong) Z7FloatingBar *actionBar;
+@property (nonatomic, strong) Z7PillButton *flowPill;
+@property (nonatomic, strong) Z7PillButton *extractAllPill;
+@property (nonatomic, strong) Z7PillButton *previewPill;
+@property (nonatomic, strong) NSSegmentedControl *viewSwitch;
+@property (nonatomic, assign) NSInteger viewMode;              // Z7WorkspaceView*
+@property (nonatomic, copy) NSString *currentDirPath;          // @"" = 归档根
+@property (nonatomic, strong) NSArray<Z7Node *> *currentDirNodes;
+@property (nonatomic, strong) NSMutableArray<NSString *> *dirBack;
+@property (nonatomic, strong) NSMutableArray<NSString *> *dirForward;
+/// 图标视图的缩略图缓存与「正在取」集合。键是引擎条目索引。
+@property (nonatomic, strong) NSMutableDictionary<NSNumber *, NSImage *> *thumbCache;
+@property (nonatomic, strong) NSMutableSet<NSNumber *> *thumbLoading;
+/// 分栏视图每一列的数据。NSBrowser 的行数只能通过「列号 → 数组」回答，
+/// 所以把层级缓存在这里，选中变化时按需截断/追加。
+@property (nonatomic, strong) NSMutableArray<NSArray<Z7Node *> *> *browserLevels;
+
 // Flow 情境操作（FR-03）
-@property (nonatomic, strong) NSButton *flowButton;
 @property (nonatomic, assign) Z7FlowActionKind flowAction;
 
 // 用途预设（FR-12）
@@ -1458,6 +1377,7 @@ static NSImage *FileIcon(NSString *name, BOOL isDir, BOOL isLink)
     self.displayRoots = @[];
     [self buildCompressionControls];
     [self buildTreeAndEmptyState];
+    [self buildWorkspaceChrome];
     [self buildLogDrawer];
     [self buildStatusBar];
     [self assembleContent];
@@ -2682,8 +2602,39 @@ static void Z7SelectPopupTitle(NSPopUpButton *p, NSString *title)
     }
 
     NSRect r = NSMakeRect(0.0, bottom, NSWidth(b), MAX(0.0, NSHeight(b) - bottom));
-    self.outlineScroll.frame = r;
-    self.emptyState.frame = r;
+
+    // 内容区再切成：面包屑（顶部 34pt）＋ 左内容 ＋ 右侧详情面板 ＋ 悬浮动作条（覆盖）。
+    // 窄窗时收起详情面板：它固定 208pt，窗口 460pt 时会把列表压到 240pt 以下，
+    // 那时「看清文件名」比「看到文件信息」重要。
+    const CGFloat crumbH = 34.0;
+    const CGFloat gap = 12.0;
+    const BOOL showPane = (NSWidth(r) >= 620.0) && self.archivePath.length > 0;
+    const CGFloat paneW = showPane ? Z7DetailPaneWidth : 0.0;
+    const CGFloat leftW = MAX(0.0, NSWidth(r) - (showPane ? paneW + gap : 0.0));
+
+    NSRect body = NSMakeRect(0.0, NSMinY(r), leftW, NSHeight(r));
+    NSRect crumb = NSMakeRect(0.0, NSMaxY(r) - crumbH, leftW, crumbH);
+    NSRect content = NSMakeRect(0.0, NSMinY(body), leftW, MAX(0.0, NSHeight(body) - crumbH));
+
+    self.crumbBar.frame = crumb;
+    self.outlineScroll.frame = content;
+    self.iconScroll.frame = content;
+    self.browser.frame = NSInsetRect(content, 8, 6);
+    self.emptyState.frame = NSMakeRect(0.0, NSMinY(r), NSWidth(r), NSHeight(r));
+    self.detailPane.frame = showPane
+        ? NSMakeRect(NSMaxX(r) - paneW - 8.0, NSMinY(r) + 8.0, paneW, NSHeight(r) - 16.0)
+        : NSZeroRect;
+    // 显隐必须在这里定：updateEmptyState 跑在布局之前，那时 frame 还是 0，
+    // 按「宽度 < 1」判隐藏会让面板永远不出现。
+    self.detailPane.hidden = !showPane || self.displayRoots.count == 0;
+
+    [self.actionBar sizeToFitContent];
+    NSSize barSize = self.actionBar.frame.size;
+    self.actionBar.frame = NSMakeRect(16.0, NSMinY(content) + 14.0, barSize.width, barSize.height);
+
+    // 图标视图自己管滚动，但必须跟着可视区一起变尺寸，否则换窗口大小时
+    // 它会保留旧宽度、右侧留出一条空白。
+    self.iconView.frame = NSMakeRect(0, 0, NSWidth(content), NSHeight(content));
 }
 
 /// 只有真的没有内容可显示时才占据整个内容区——空状态与表格互斥，不叠加。
@@ -2691,7 +2642,13 @@ static void Z7SelectPopupTitle(NSPopUpButton *p, NSString *title)
 {
     BOOL hasContent = (self.displayRoots.count > 0);
     self.emptyState.hidden = hasContent;
-    self.outlineScroll.hidden = !hasContent;
+    self.crumbBar.hidden = !hasContent;
+    self.actionBar.hidden = !hasContent;
+    // 详情面板的显隐由 layoutContentFrames 依据实际宽度决定（见那里的说明）。
+    // 三视图互斥：只有当前模式对应那个可见，其余收起。
+    self.outlineScroll.hidden = !hasContent || self.viewMode != 1;
+    self.iconScroll.hidden = !hasContent || self.viewMode != 0;
+    self.browser.hidden = !hasContent || self.viewMode != 2;
     if (hasContent) return;
 
     NSImage *icon = nil;
@@ -2808,21 +2765,11 @@ static void Z7SelectPopupTitle(NSPopUpButton *p, NSString *title)
     self.cancelBtn.toolTip = @"停止当前任务（⌘.）";
     self.cancelBtn.hidden = YES;
 
-    // Flow：随选中内容变化的主动作。用系统紫而不是自绘胶囊——自绘要自己处理
-    // 深色模式、按下态、辅助功能描边，而 bezelColor 这几件事系统都做对了。
-    self.flowButton = [NSButton buttonWithTitle:@"" target:self action:@selector(doFlow:)];
-    self.flowButton.translatesAutoresizingMaskIntoConstraints = NO;
-    self.flowButton.bezelStyle = NSBezelStyleRounded;
-    self.flowButton.controlSize = NSControlSizeSmall;
-    self.flowButton.font = [NSFont systemFontOfSize:11 weight:NSFontWeightMedium];
-    self.flowButton.bezelColor = [NSColor systemPurpleColor];
-    self.flowButton.hidden = YES;
-    [self.flowButton setContentHuggingPriority:NSLayoutPriorityDefaultHigh
-                                forOrientation:NSLayoutConstraintOrientationHorizontal];
-
+    // Flow 主动作在**底部悬浮动作条**里（ArcZip 的位置），状态栏只放状态。
+    // 早期版本把紫色按钮塞在状态栏右侧，与「全部解压」分成两处，用户要点两下才
+    // 找得到——这是本节改为动作条的直接原因。
     NSStackView *row = [NSStackView stackViewWithViews:@[self.statusLabel, self.summaryLabel,
-                                                         self.flowButton, self.progress,
-                                                         self.cancelBtn]];
+                                                         self.progress, self.cancelBtn]];
     row.orientation = NSUserInterfaceLayoutOrientationHorizontal;
     row.alignment = NSLayoutAttributeCenterY;
     row.distribution = NSStackViewDistributionFill;
@@ -2869,6 +2816,11 @@ static void Z7SelectPopupTitle(NSPopUpButton *p, NSString *title)
     [self.drop addSubview:self.logSeparator];
     [self.drop addSubview:self.logScroll];
     [self.drop addSubview:self.outlineScroll];
+    [self.drop addSubview:self.iconScroll];
+    [self.drop addSubview:self.browser];
+    [self.drop addSubview:self.crumbBar];
+    [self.drop addSubview:self.detailPane];
+    [self.drop addSubview:self.actionBar];
     [self.drop addSubview:self.emptyState];
 
     // 内容区（表格/空状态/日志）用显式 frame，窗口的内容自适应尺寸会因此变得
@@ -2885,6 +2837,524 @@ static void Z7SelectPopupTitle(NSPopUpButton *p, NSString *title)
     //
     // ⚠️ 别再给 self.outline.menu 赋值：重写后的 menuForEvent: 直接返回自建菜单、
     // 从不读 self.menu，那个赋值会变成没人用的死代码，误导后来者以为菜单是静态的。
+}
+
+
+#pragma mark 工作区外观（面包屑 / 三视图 / 详情 / 动作条）
+
+static NSString *Z7ShortDate(NSDate *d)
+{
+    if (!d) return @"—";
+    return [NSDateFormatter localizedStringFromDate:d
+                                         dateStyle:NSDateFormatterMediumStyle
+                                         timeStyle:NSDateFormatterShortStyle];
+}
+
+- (void)buildWorkspaceChrome
+{
+    self.dirBack = [NSMutableArray array];
+    self.dirForward = [NSMutableArray array];
+    self.thumbCache = [NSMutableDictionary dictionary];
+    self.thumbLoading = [NSMutableSet set];
+    self.browserLevels = [NSMutableArray array];
+    self.currentDirPath = @"";
+    self.currentDirNodes = @[];
+
+    // 视图模式记在 defaults 里：用户选了分栏视图，下次打开同一个归档还在分栏。
+    NSInteger saved = [[NSUserDefaults standardUserDefaults] integerForKey:@"Z7WorkspaceViewMode"];
+    self.viewMode = (saved >= Z7WorkspaceViewIcons && saved <= Z7WorkspaceViewColumns)
+                  ? saved : Z7WorkspaceViewIcons;
+
+    __weak MainViewController *weakSelf = self;
+
+    self.crumbBar = [[Z7BreadcrumbBar alloc] initWithFrame:NSZeroRect];
+    self.crumbBar.onBack = ^{ [weakSelf dirGoBack]; };
+    self.crumbBar.onForward = ^{ [weakSelf dirGoForward]; };
+    self.crumbBar.onUp = ^{ [weakSelf dirGoUp]; };
+    self.crumbBar.onPick = ^(NSString *p) { [weakSelf setCurrentDirectory:p pushHistory:YES]; };
+
+    // 图标视图
+    NSCollectionViewFlowLayout *flow = [[NSCollectionViewFlowLayout alloc] init];
+    flow.itemSize = NSMakeSize(100, 104);
+    flow.minimumInteritemSpacing = 10;
+    flow.minimumLineSpacing = 16;
+    flow.sectionInset = NSEdgeInsetsMake(18, 16, 18, 16);
+
+    self.iconView = [[NSCollectionView alloc] initWithFrame:NSZeroRect];
+    self.iconView.collectionViewLayout = flow;
+    self.iconView.dataSource = self;
+    self.iconView.delegate = self;
+    self.iconView.selectable = YES;
+    self.iconView.allowsMultipleSelection = YES;
+    self.iconView.backgroundColors = @[[NSColor clearColor]];
+    [self.iconView registerClass:[Z7IconItem class] forItemWithIdentifier:@"icon"];
+    [self.iconView registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
+    [self.iconView setDraggingSourceOperationMask:NSDragOperationCopy forLocal:NO];
+    NSClickGestureRecognizer *dbl =
+        [[NSClickGestureRecognizer alloc] initWithTarget:self action:@selector(iconDoubleClick:)];
+    dbl.numberOfClicksRequired = 2;
+    [self.iconView addGestureRecognizer:dbl];
+
+    self.iconScroll = [[NSScrollView alloc] initWithFrame:NSZeroRect];
+    self.iconScroll.drawsBackground = YES;
+    self.iconScroll.backgroundColor = [NSColor textBackgroundColor];
+    self.iconScroll.hasVerticalScroller = YES;
+    self.iconScroll.autohidesScrollers = YES;
+    self.iconScroll.borderType = NSNoBorder;
+    self.iconScroll.documentView = self.iconView;
+
+    // 分栏视图：用 NSBrowser 而不是自建三列表格。它本来就是 Finder 分栏的那套
+    // 交互（逐列展开、键盘左右进出、自动滚动到选中列），自建只能做到「像」。
+    self.browser = [[NSBrowser alloc] initWithFrame:NSZeroRect];
+    self.browser.delegate = self;
+    self.browser.allowsMultipleSelection = NO;
+    self.browser.allowsEmptySelection = YES;
+    self.browser.hasHorizontalScroller = YES;
+    self.browser.separatesColumns = NO;
+    self.browser.takesTitleFromPreviousColumn = NO;
+    self.browser.minColumnWidth = 170;
+    // 不要设 rowHeight：本类走的是「矩阵代理」（numberOfRowsInColumn + willDisplayCell），
+    // AppKit 对这条路径明确禁止 setRowHeight:，设了直接抛
+    // 「setRowHeight: is not supported for browsers with matrix delegates」，
+    // 而且是**在窗口挂载时**才抛，表现为启动即崩。行高改由 cell 自身决定。
+    self.browser.columnResizingType = NSBrowserNoColumnResizing;
+    self.browser.backgroundColor = [NSColor textBackgroundColor];
+    self.browser.target = self;
+    self.browser.action = @selector(browserSelectionChanged:);
+    self.browser.doubleAction = @selector(browserDoubleClicked:);
+
+    self.detailPane = [[Z7DetailPane alloc] initWithFrame:NSZeroRect];
+
+    // 底部悬浮动作条：Flow 主动作 + 全部解压 + 预览。
+    self.actionBar = [[Z7FloatingBar alloc] initWithFrame:NSZeroRect];
+    self.flowPill = [Z7PillButton pill:@"解压" symbol:@"bolt.fill" key:nil];
+    self.flowPill.tinted = YES;
+    self.flowPill.target = self;
+    self.flowPill.action = @selector(doFlow:);
+    self.flowPill.hidden = YES;
+
+    self.extractAllPill = [Z7PillButton pill:@"全部解压" symbol:@"arrow.down.to.line" key:@"⏎"];
+    self.extractAllPill.target = self;
+    self.extractAllPill.action = @selector(doExtract:);
+
+    self.previewPill = [Z7PillButton pill:@"预览" symbol:@"eye" key:@"空格"];
+    self.previewPill.target = self;
+    self.previewPill.action = @selector(doPreview:);
+
+    [self.actionBar.stack addArrangedSubview:self.flowPill];
+    [self.actionBar.stack addArrangedSubview:self.extractAllPill];
+    [self.actionBar.stack addArrangedSubview:self.previewPill];
+
+    // 视图切换：三段单选的图标控件。用 NSSegmentedControl 而不是三个按钮，
+    // 因为「三选一」的语义、键盘左右切换、辅助功能角色系统都已经做对了。
+    self.viewSwitch = [NSSegmentedControl
+        segmentedControlWithImages:@[[self viewSwitchImage:@"square.grid.2x2"],
+                                     [self viewSwitchImage:@"list.bullet"],
+                                     [self viewSwitchImage:@"rectangle.split.3x1"]]
+                      trackingMode:NSSegmentSwitchTrackingSelectOne
+                            target:self
+                            action:@selector(viewModeChanged:)];
+    self.viewSwitch.segmentStyle = NSSegmentStyleSeparated;
+    self.viewSwitch.selectedSegment = self.viewMode;
+    for (NSInteger i = 0; i < 3; i++) {
+        [self.viewSwitch setWidth:30 forSegment:i];
+    }
+    self.viewSwitch.toolTip = @"图标 / 列表 / 分栏";
+}
+
+- (NSImage *)viewSwitchImage:(NSString *)name
+{
+    NSImage *img = [NSImage imageWithSystemSymbolName:name accessibilityDescription:nil];
+    NSImageSymbolConfiguration *cfg =
+        [NSImageSymbolConfiguration configurationWithPointSize:12 weight:NSFontWeightMedium];
+    return [img imageWithSymbolConfiguration:cfg];
+}
+
+- (void)viewModeChanged:(id)s
+{
+    NSInteger m = self.viewSwitch.selectedSegment;
+    if (m == self.viewMode) return;
+    self.viewMode = m;
+    [[NSUserDefaults standardUserDefaults] setInteger:m forKey:@"Z7WorkspaceViewMode"];
+    [self updateEmptyState];
+    [self refreshWorkspace];
+    [self layoutContentFrames];
+}
+
+/// 切到某个目录（面包屑、双击目录、Mini 放大都汇到这里）。
+- (void)setCurrentDirectory:(NSString *)path pushHistory:(BOOL)push
+{
+    NSString *target = path ?: @"";
+    if (push && ![target isEqualToString:self.currentDirPath ?: @""]) {
+        [self.dirBack addObject:self.currentDirPath ?: @""];
+        [self.dirForward removeAllObjects];
+    }
+    self.currentDirPath = target;
+    [self refreshWorkspace];
+}
+
+- (void)dirGoBack
+{
+    if (!self.dirBack.count) return;
+    NSString *p = self.dirBack.lastObject;
+    [self.dirBack removeLastObject];
+    [self.dirForward addObject:self.currentDirPath ?: @""];
+    self.currentDirPath = p;
+    [self refreshWorkspace];
+}
+
+- (void)dirGoForward
+{
+    if (!self.dirForward.count) return;
+    NSString *p = self.dirForward.lastObject;
+    [self.dirForward removeLastObject];
+    [self.dirBack addObject:self.currentDirPath ?: @""];
+    self.currentDirPath = p;
+    [self refreshWorkspace];
+}
+
+- (void)dirGoUp
+{
+    if (!self.currentDirPath.length) return;
+    [self setCurrentDirectory:self.currentDirPath.stringByDeletingLastPathComponent
+                  pushHistory:YES];
+}
+
+/// 按归档内路径取该目录的子项。逐段下钻而不是全树扫描：目录层级通常只有几层。
+- (NSArray<Z7Node *> *)nodesInDirectory:(NSString *)path
+{
+    if (!self.roots.count) return @[];
+    if (!path.length) return self.roots;
+
+    NSArray<Z7Node *> *level = self.roots;
+    Z7Node *found = nil;
+    for (NSString *part in [path componentsSeparatedByString:@"/"]) {
+        if (!part.length) continue;
+        found = nil;
+        for (Z7Node *n in level) {
+            if ([n.name isEqualToString:part]) { found = n; break; }
+        }
+        if (!found) return @[];
+        level = found.children;
+    }
+    return found ? found.children : @[];
+}
+
+- (void)refreshWorkspace
+{
+    self.currentDirNodes = [self nodesInDirectory:self.currentDirPath];
+
+    NSArray *crumbs = Z7CrumbsForPath(self.archivePath.lastPathComponent, self.currentDirPath);
+    [self.crumbBar updateWithCrumbs:crumbs
+                            canBack:self.dirBack.count > 0
+                         canForward:self.dirForward.count > 0];
+
+    [self.iconView reloadData];
+    [self.browserLevels removeAllObjects];
+    [self.browserLevels addObject:self.currentDirNodes ?: @[]];
+    [self.browser loadColumnZero];
+    // 归档刚载入时窗口尺寸没变，viewDidLayout 不会自己再来一次；而详情面板的
+    // 显隐是在布局里按宽度定的。这里直接重排一次，否则面板要等用户拖一下窗口才出现。
+    [self layoutContentFrames];
+    [self updateDetailPane];
+    [self updateFlowButton];
+    self.extractAllPill.enabled = self.displayRoots.count > 0;
+}
+
+#pragma mark 图标视图数据源
+
+- (NSInteger)collectionView:(NSCollectionView *)cv numberOfItemsInSection:(NSInteger)section
+{
+    return (NSInteger)self.currentDirNodes.count;
+}
+
+- (NSCollectionViewItem *)collectionView:(NSCollectionView *)cv
+        itemForRepresentedObjectAtIndexPath:(NSIndexPath *)ip
+{
+    Z7IconItem *item = [cv makeItemWithIdentifier:@"icon" forIndexPath:ip];
+    if (ip.item >= (NSInteger)self.currentDirNodes.count) return item;
+    Z7Node *n = self.currentDirNodes[ip.item];
+    BOOL selected = [cv.selectionIndexPaths containsObject:ip];
+    NSImage *thumb = [self thumbnailForNode:n];
+    [item configureWithTitle:n.displayName
+                       image:(thumb ?: [self symbolForNode:n])
+                        tint:(thumb ? [NSColor clearColor] : [self tintForNode:n])
+                    selected:selected];
+    item.draggable = !n.isDirectory;
+    return item;
+}
+
+- (void)collectionView:(NSCollectionView *)cv didSelectItemsAtIndexPaths:(NSSet<NSIndexPath *> *)paths
+{
+    [self refreshIconSelectionAppearance];
+    [self updateDetailPane];
+    [self updateFlowButton];
+}
+
+- (void)collectionView:(NSCollectionView *)cv didDeselectItemsAtIndexPaths:(NSSet<NSIndexPath *> *)paths
+{
+    [self refreshIconSelectionAppearance];
+    [self updateDetailPane];
+    [self updateFlowButton];
+}
+
+- (void)refreshIconSelectionAppearance
+{
+    for (NSIndexPath *ip in self.iconView.selectionIndexPaths) {
+        Z7IconItem *item = (Z7IconItem *)[self.iconView itemAtIndexPath:ip];
+        if (ip.item >= (NSInteger)self.currentDirNodes.count) continue;
+        Z7Node *n = self.currentDirNodes[ip.item];
+        [item configureWithTitle:n.displayName
+                           image:[self symbolForNode:n]
+                            tint:[self tintForNode:n]
+                        selected:YES];
+    }
+    // 取消选中的项没有出现在 selectionIndexPaths 里，只能按「可见但未选中」反推。
+    for (NSCollectionViewItem *obj in self.iconView.visibleItems) {
+        if (![obj isKindOfClass:[Z7IconItem class]]) continue;
+        NSIndexPath *path = [self.iconView indexPathForItem:obj];
+        if (!path || path.item >= (NSInteger)self.currentDirNodes.count) continue;
+        if ([self.iconView.selectionIndexPaths containsObject:path]) continue;
+        Z7Node *n = self.currentDirNodes[path.item];
+        [(Z7IconItem *)obj configureWithTitle:n.displayName
+                                        image:[self symbolForNode:n]
+                                         tint:[self tintForNode:n]
+                                     selected:NO];
+    }
+}
+
+- (id<NSPasteboardWriting>)collectionView:(NSCollectionView *)cv
+            pasteboardWriterForItemAtIndexPath:(NSIndexPath *)ip
+{
+    if (ip.item >= (NSInteger)self.currentDirNodes.count) return nil;
+    Z7Node *n = self.currentDirNodes[ip.item];
+    if (n.isDirectory || n.index == UINT32_MAX) return nil;
+    NSFilePromiseProvider *p = [[NSFilePromiseProvider alloc] initWithFileType:@"public.data"
+                                                                     delegate:self];
+    p.userInfo = n.path;
+    return p;
+}
+
+- (void)iconDoubleClick:(NSClickGestureRecognizer *)gr
+{
+    NSPoint p = [gr locationInView:self.iconView];
+    NSIndexPath *ip = [self.iconView indexPathForItemAtPoint:p];
+    if (!ip || ip.item >= (NSInteger)self.currentDirNodes.count) return;
+    Z7Node *n = self.currentDirNodes[ip.item];
+    if (n.isDirectory) {
+        [self setCurrentDirectory:n.path pushHistory:YES];
+    } else {
+        [self.iconView selectItemsAtIndexPaths:
+            [NSSet setWithObject:ip] scrollPosition:NSCollectionViewScrollPositionNone];
+        [self doPreview:nil];
+    }
+}
+
+/// 图片条目在图标视图里给真缩略图。没有缩略图时先用符号占位并排一次后台读取，
+/// 读到后只刷新那一个格子——整表 reload 会让滚动位置跳回顶部。
+- (NSImage *)thumbnailForNode:(Z7Node *)n
+{
+    if (n.isDirectory || n.index == UINT32_MAX) return nil;
+    if (Z7FileKindForName(n.name) != Z7FileKindImage) return nil;
+    if (n.hasSize && n.size > 8ull * 1024 * 1024) return nil;   // 太大不值得为图标解一次
+
+    NSNumber *key = @(n.index);
+    NSImage *cached = self.thumbCache[key];
+    if (cached) return cached;
+    if ([self.thumbLoading containsObject:key]) return nil;
+    if (!self.hoverArchive) return nil;
+
+    [self.thumbLoading addObject:key];
+    Z7Archive *arc = self.hoverArchive;
+    NSUInteger generation = self.contentGeneration;
+    __weak MainViewController *weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        BOOL tooLarge = NO;
+        NSData *data = [arc extractItemAtIndex:n.index maxBytes:8 * 1024 * 1024
+                                     tooLarge:&tooLarge callback:nil error:NULL];
+        NSImage *img = data.length ? [[NSImage alloc] initWithData:data] : nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            MainViewController *me = weakSelf;
+            if (!me) return;
+            [me.thumbLoading removeObject:key];
+            if (me.contentGeneration != generation) return;
+            if (!img) return;
+            me.thumbCache[key] = img;
+            // 只刷新这一个格子：整表 reload 会把滚动位置弹回顶部。
+            NSInteger idx = [me.currentDirNodes indexOfObjectIdenticalTo:n];
+            if (idx == NSNotFound) return;
+            NSIndexPath *path = [NSIndexPath indexPathForItem:idx inSection:0];
+            [me.iconView reloadItemsAtIndexPaths:[NSSet setWithObject:path]];
+        });
+    });
+    return nil;
+}
+
+#pragma mark 分栏视图
+
+- (NSInteger)browser:(NSBrowser *)browser numberOfRowsInColumn:(NSInteger)column
+{
+    if (column < 0 || column >= (NSInteger)self.browserLevels.count) return 0;
+    return (NSInteger)self.browserLevels[column].count;
+}
+
+- (void)browser:(NSBrowser *)browser willDisplayCell:(NSBrowserCell *)cell
+          atRow:(NSInteger)row column:(NSInteger)column
+{
+    if (column < 0 || column >= (NSInteger)self.browserLevels.count) return;
+    NSArray<Z7Node *> *nodes = self.browserLevels[column];
+    if (row < 0 || row >= (NSInteger)nodes.count) return;
+    Z7Node *n = nodes[row];
+    cell.title = n.displayName ?: @"";
+    // 分栏的行只有 24pt 高，图标必须按行内尺寸取；用图标视图那套 38/44pt
+    // 会把相邻行整片糊成黑块（实测就是这个现象）。
+    cell.image = [self symbolForNode:n pointSize:15];
+    cell.leaf = !n.isDirectory;
+    // 选中时靠它把 cell 反查回节点，不必再按行号猜。
+    cell.representedObject = n;
+}
+
+/// 取某一列当前选中的节点。
+- (Z7Node *)browserSelectedNodeInColumn:(NSInteger)column
+{
+    if (column < 0 || column >= (NSInteger)self.browserLevels.count) return nil;
+    NSArray<Z7Node *> *nodes = self.browserLevels[column];
+    NSInteger row = [self.browser selectedRowInColumn:column];
+    if (row < 0 || row >= (NSInteger)nodes.count) return nil;
+    return nodes[row];
+}
+
+- (void)browserSelectionChanged:(id)sender
+{
+    NSInteger col = self.browser.lastColumn;
+    Z7Node *n = [self browserSelectedNodeInColumn:col];
+    // 选中目录 → 展开下一列；选中文件 → 收起更深的所有列，避免右侧留着
+    // 一组与当前选中无关的旧列。
+    while ((NSInteger)self.browserLevels.count > col + 1) [self.browserLevels removeLastObject];
+    if (n.isDirectory && n.children.count) {
+        [self.browserLevels addObject:n.children];
+        [self.browser reloadColumn:col + 1];
+    }
+    [self updateDetailPane];
+    [self updateFlowButton];
+}
+
+- (void)browserDoubleClicked:(id)sender
+{
+    Z7Node *n = [self browserSelectedNodeInColumn:self.browser.lastColumn];
+    if (!n) return;
+    if (n.isDirectory) [self setCurrentDirectory:n.path pushHistory:YES];
+    else [self doPreview:nil];
+}
+
+#pragma mark 三视图共用的图标与选中
+
+- (NSImage *)symbolForNode:(Z7Node *)n
+{
+    return [self symbolForNode:n pointSize:(n.isDirectory ? 44 : 38)];
+}
+
+- (NSImage *)symbolForNode:(Z7Node *)n pointSize:(CGFloat)pt
+{
+    NSString *name = @"doc";
+    if (n.isDirectory) {
+        name = (Z7FileKindForName(n.name) == Z7FileKindApplication) ? @"app.fill" : @"folder.fill";
+    } else {
+        switch (Z7FileKindForName(n.name)) {
+            case Z7FileKindImage:    name = @"photo"; break;
+            case Z7FileKindText:     name = @"doc.text"; break;
+            case Z7FileKindDocument: name = @"doc.richtext"; break;
+            case Z7FileKindFont:     name = @"textformat"; break;
+            default:                 name = @"doc"; break;
+        }
+    }
+    return Z7Symbol(name, pt, NSFontWeightRegular);
+}
+
+- (NSColor *)tintForNode:(Z7Node *)n
+{
+    if (n.isDirectory) {
+        return Z7FileKindForName(n.name) == Z7FileKindApplication ? Z7Accent()
+                                                                  : [NSColor systemBlueColor];
+    }
+    switch (Z7FileKindForName(n.name)) {
+        case Z7FileKindImage:    return [NSColor systemTealColor];
+        case Z7FileKindFont:     return [NSColor systemPurpleColor];
+        case Z7FileKindDocument: return [NSColor systemOrangeColor];
+        default:                 return [NSColor secondaryLabelColor];
+    }
+}
+
+/// 当前视图的选中项。三视图共用它，所以 Flow、预览、解压都不需要知道自己
+/// 是被哪个视图触发的——这是「换视图不换行为」的前提。
+- (NSArray<Z7Node *> *)workspaceSelectedNodes
+{
+    if (self.viewMode == Z7WorkspaceViewIcons) {
+        NSMutableArray<Z7Node *> *out = [NSMutableArray array];
+        for (NSIndexPath *ip in self.iconView.selectionIndexPaths) {
+            if (ip.item < (NSInteger)self.currentDirNodes.count) {
+                [out addObject:self.currentDirNodes[ip.item]];
+            }
+        }
+        return out;
+    }
+    if (self.viewMode == Z7WorkspaceViewColumns) {
+        Z7Node *n = [self browserSelectedNodeInColumn:self.browser.lastColumn];
+        return n ? @[n] : @[];
+    }
+    return @[];
+}
+
+#pragma mark 详情面板
+
+- (void)updateDetailPane
+{
+    if (!self.detailPane || self.detailPane.hidden) return;
+    if (!self.archivePath.length) { [self.detailPane clear]; return; }
+
+    NSArray<Z7Node *> *sel = [self selectedNodes];
+    Z7Node *n = sel.firstObject;
+
+    if (!n) {
+        NSDictionary *attrs = [[NSFileManager defaultManager]
+                               attributesOfItemAtPath:self.archivePath error:NULL];
+        unsigned long long size = [attrs[NSFileSize] unsignedLongLongValue];
+        NSDate *mod = attrs[NSFileModificationDate];
+        NSString *kind = [NSString stringWithFormat:@"%@ 压缩包",
+                          self.archivePath.pathExtension.length
+                              ? self.archivePath.pathExtension.uppercaseString : @"归档"];
+        [self.detailPane showIcon:[[NSWorkspace sharedWorkspace] iconForFile:self.archivePath]
+                            title:self.archivePath.lastPathComponent
+                             kind:kind
+                             rows:@[@[@"大小", Z7FormatBytes(size)],
+                                    @[@"项目", [NSString stringWithFormat:@"%lu",
+                                                (unsigned long)self.hoverArchive.itemCount]],
+                                    @[@"加密", self.archiveHeaderEncrypted ? @"是" : @"否"],
+                                    @[@"修改日期", Z7ShortDate(mod)]]];
+        return;
+    }
+
+    NSMutableArray<NSArray<NSString *> *> *rows = [NSMutableArray array];
+    if (n.hasSize) [rows addObject:@[@"大小", Z7FormatBytes(n.size)]];
+    if (n.hasPacked) [rows addObject:@[@"压缩后", Z7FormatBytes(n.packed)]];
+    if (n.ratio >= 0) [rows addObject:@[@"压缩率", [NSString stringWithFormat:@"%.0f%%", n.ratio]]];
+    if (n.modified) [rows addObject:@[@"修改时间", Z7ShortDate(n.modified)]];
+    if (n.encrypted) [rows addObject:@[@"加密", @"是"]];
+    if (n.hasCRC) [rows addObject:@[@"CRC", n.crcText]];
+
+    NSString *kind = n.isDirectory ? @"文件夹" : @"文件";
+    switch (Z7FileKindForName(n.name)) {
+        case Z7FileKindImage: kind = @"图片"; break;
+        case Z7FileKindText:  kind = @"文本"; break;
+        case Z7FileKindFont:  kind = @"字体"; break;
+        case Z7FileKindApplication: kind = @"应用程序包"; break;
+        case Z7FileKindDocument: kind = @"文档"; break;
+        default: break;
+    }
+    [self.detailPane showIcon:[self symbolForNode:n]
+                        title:n.displayName
+                         kind:kind
+                         rows:rows];
 }
 
 #pragma mark 工具栏
@@ -3006,17 +3476,20 @@ static void Z7SelectPopupTitle(NSPopUpButton *p, NSString *title)
                                                : Z7FlowDecide([self flowItemsForSelection]);
     self.flowAction = kind;
     if (kind == Z7FlowActionNone) {
-        self.flowButton.hidden = YES;
+        self.flowPill.hidden = YES;
+        [self.actionBar sizeToFitContent];
         return;
     }
 
-    self.flowButton.title = Z7FlowActionTitle(kind);
-    NSImage *icon = [NSImage imageWithSystemSymbolName:Z7FlowActionSymbol(kind)
-                              accessibilityDescription:nil];
-    self.flowButton.image = icon;
-    self.flowButton.imagePosition = NSImageLeading;
-    self.flowButton.hidden = NO;
-    self.flowButton.toolTip = Z7FlowActionTitle(kind);
+    [self.flowPill setTitle:Z7FlowActionTitle(kind) symbol:Z7FlowActionSymbol(kind)];
+    self.flowPill.hidden = NO;
+    self.flowPill.toolTip = Z7FlowActionTitle(kind);
+    [self.actionBar sizeToFitContent];
+
+    // 动作条宽度随 Flow 的出现/消失变化，位置又是按 frame 摆的，必须立刻重排。
+    NSSize barSize = self.actionBar.frame.size;
+    NSRect old = self.actionBar.frame;
+    self.actionBar.frame = NSMakeRect(NSMinX(old), NSMinY(old), barSize.width, barSize.height);
 }
 
 - (void)doFlow:(id)s
@@ -3080,13 +3553,13 @@ static void Z7SelectPopupTitle(NSPopUpButton *p, NSString *title)
     return @[@"open", @"new", @"options", NSToolbarSpaceItemIdentifier,
              @"extract", @"add", @"delete", @"test",
              NSToolbarFlexibleSpaceItemIdentifier,
-             @"search", @"log"];
+             @"viewmode", @"search", @"log"];
 }
 
 - (NSArray<NSToolbarItemIdentifier> *)toolbarAllowedItemIdentifiers:(NSToolbar *)tb
 {
     return @[@"open", @"new", @"extract", @"add", @"delete", @"test",
-             @"search", @"options", @"log",
+             @"search", @"options", @"log", @"viewmode",
              NSToolbarSpaceItemIdentifier, NSToolbarFlexibleSpaceItemIdentifier];
 }
 
@@ -3094,6 +3567,25 @@ static void Z7SelectPopupTitle(NSPopUpButton *p, NSString *title)
      itemForItemIdentifier:(NSToolbarItemIdentifier)ident
  willBeInsertedIntoToolbar:(BOOL)flag
 {
+    if ([ident isEqualToString:@"viewmode"]) {
+        NSView *box = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 96, 26)];
+        self.viewSwitch.translatesAutoresizingMaskIntoConstraints = NO;
+        [box addSubview:self.viewSwitch];
+        [NSLayoutConstraint activateConstraints:@[
+            [box.widthAnchor constraintEqualToConstant:96],
+            [box.heightAnchor constraintEqualToConstant:26],
+            [self.viewSwitch.centerXAnchor constraintEqualToAnchor:box.centerXAnchor],
+            [self.viewSwitch.centerYAnchor constraintEqualToAnchor:box.centerYAnchor],
+        ]];
+        NSToolbarItem *it = [[NSToolbarItem alloc] initWithItemIdentifier:ident];
+        it.label = @"视图";
+        it.paletteLabel = @"视图";
+        it.view = box;
+        it.target = self;
+        it.action = @selector(viewModeChanged:);
+        return it;
+    }
+
     if ([ident isEqualToString:@"search"]) {
         // 搜索框放在普通 item 的自定义视图里，而不是 NSSearchToolbarItem。
         //
@@ -3728,6 +4220,47 @@ static const NSUInteger kZ7LogCharLimit = 200000;
 /// 打开归档，成功后再执行一个动作。Finder 服务「用 7-Zip 解压」要的是「打开完就解压」，
 /// 而打开是异步的（大归档要读好几秒），靠延时猜时间不可靠——所以把后续动作挂到打开
 /// 完成的回调上，而不是 `performSelector:afterDelay:`。
+/// 定位到归档内的某个目录。
+///
+/// 现在做的是「在树里展开到它」；三视图改造后这里会变成「切换当前目录」。
+/// 之所以先用展开实现，是因为 Mini 放大过来时用户期待的是**看到刚才那一层**，
+/// 达不到这一点就等于把小窗里的导航丢了。
+- (void)browseToPath:(NSString *)path
+{
+    if (!path.length) return;
+    NSMutableArray<Z7Node *> *chain = [NSMutableArray array];
+    for (Z7Node *root in self.roots) {
+        if ([root.path isEqualToString:path] ||
+            [path hasPrefix:[root.path stringByAppendingString:@"/"]]) {
+            Z7Node *n = root;
+            [chain addObject:n];
+            while (n) {
+                Z7Node *next = nil;
+                for (Z7Node *c in n.children) {
+                    if ([c.path isEqualToString:path] ||
+                        [path hasPrefix:[c.path stringByAppendingString:@"/"]]) {
+                        next = c; break;
+                    }
+                }
+                if (!next) break;
+                [chain addObject:next];
+                n = next;
+            }
+            break;
+        }
+    }
+    for (Z7Node *n in chain) [self.outline expandItem:n];
+    Z7Node *target = chain.lastObject;
+    if (!target) return;
+    if (target.isDirectory && target != chain.lastObject) return;
+    NSInteger row = [self.outline rowForItem:target];
+    if (row >= 0) {
+        [self.outline selectRowIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)row]
+                  byExtendingSelection:NO];
+        [self.outline scrollRowToVisible:row];
+    }
+}
+
 - (void)openArchive:(NSString *)path thenRun:(void (^)(BOOL ok))then
 {
     [self openArchive:path password:nil then:then];
@@ -3852,6 +4385,12 @@ static const NSUInteger kZ7LogCharLimit = 200000;
             me.hoverArchive = archive;
             [me.outline reloadData];
             [me.outline expandItem:nil expandChildren:NO];
+            // 新归档从根目录开始，浏览历史一并清空：沿用上一个归档的路径
+            // 只会得到一个空目录。
+            me.currentDirPath = @"";
+            [me.dirBack removeAllObjects];
+            [me.dirForward removeAllObjects];
+            [me refreshWorkspace];
             [me setControlsEnabled:YES];
             [me updateArchiveChrome];
             [me updateEmptyState];
@@ -3946,6 +4485,10 @@ static const NSUInteger kZ7LogCharLimit = 200000;
 
 - (NSArray<Z7Node *> *)selectedNodes
 {
+    // 图标/分栏视图有各自的选中状态；三视图共用一个入口，Flow、预览、解压
+    // 才能做到「换视图不换行为」。
+    if (self.viewMode != Z7WorkspaceViewList) return [self workspaceSelectedNodes];
+
     // 直接取选中行集合，而不是从第 0 行扫到 numberOfRows。旧写法在十万条目的
     // 归档里每次都要走完全表（删除 / 解压 / 预览 / 菜单校验各一次），且稀疏选择
     // 下的代价与实际选中数无关。selectedRowIndexes 的代价只与选中数相关。
@@ -5121,7 +5664,7 @@ static NSString *UniqueArchivePath(NSString *dir, NSString *base, NSString *ext)
 - (instancetype)init
 {
     // 尺寸只是初值：紧接着的 setFrameAutosaveName: 会用上次保存的框架覆盖它。
-    NSRect frame = NSMakeRect(0, 0, 560, 420);
+    NSRect frame = NSMakeRect(0, 0, 1000, 640);
     NSWindow *w = [[NSWindow alloc] initWithContentRect:frame
         styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
                    NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable)
@@ -5135,8 +5678,8 @@ static NSString *UniqueArchivePath(NSString *dir, NSString *base, NSString *ext)
     w.toolbarStyle = NSWindowToolbarStyleUnified;
     // 先钉下最小尺寸，再挂 contentViewController：否则窗口会按内容的自适应尺寸
     // 收缩（内容区是显式 frame，不参与约束，窗口宽度无从约束）。
-    w.contentMinSize = NSMakeSize(460, 320);
-    w.minSize = NSMakeSize(460, 320);
+    w.contentMinSize = NSMakeSize(720, 460);
+    w.minSize = NSMakeSize(720, 460);
     w.tabbingIdentifier = @"7ZipArchive";
     w.delegate = self;
 
@@ -5148,8 +5691,20 @@ static NSString *UniqueArchivePath(NSString *dir, NSString *base, NSString *ext)
     // 会停在内容自适应得到的最小尺寸上，这里显式给回默认尺寸。
     // 键名带版本后缀：早先的版本已把 1040×700 写进 @"7ZipMainWindow"，沿用旧名会
     // 让新默认尺寸被那份历史记录永久盖掉（改尺寸时必须一并换名）。
-    if (![w setFrameAutosaveName:@"7ZipMainWindow2"]) {
-        [w setContentSize:NSMakeSize(560, 420)];
+    // 键名带版本后缀：改默认尺寸必须换名，否则历史 frame 会永久盖掉新默认值
+    // （见 BUILD.md 坑点 7 的第 1 条）。
+    //
+    // 判断「有没有存过框架」不能看 setFrameAutosaveName: 的返回值——它在只是
+    // **登记了新名字**、并没有恢复任何东西时也返回 YES，于是默认尺寸永远不生效
+    // （实测：窗口停在最小尺寸 720×460，看起来像「默认值改了没用」）。
+    // 直接查持久域里有没有这个键，才是这件事的真相。
+    NSString *frameKey = @"NSWindow Frame 7ZipMainWindow3";
+    NSDictionary *domain = [[NSUserDefaults standardUserDefaults]
+                            persistentDomainForName:[NSBundle mainBundle].bundleIdentifier ?: @""];
+    const BOOL hadSavedFrame = [domain[frameKey] isKindOfClass:[NSString class]];
+    [w setFrameAutosaveName:frameKey];
+    if (!hadSavedFrame) {
+        [w setContentSize:NSMakeSize(1000, 640)];
         [w center];
     }
     return self;
@@ -5200,6 +5755,9 @@ static NSString *UniqueArchivePath(NSString *dir, NSString *base, NSString *ext)
                                   NSMenuItemValidation, Z7StatusDropReceiver>
 /// 活着的窗口。关掉的窗口会通过 Z7WindowController.onClose 自我摘除。
 @property (nonatomic, strong) NSMutableArray<Z7WindowController *> *windowControllers;
+/// 活着的 Mini 浮层。与完整工作区分开维护：两者是不同的窗口类型，
+/// 「复用空窗口」的逻辑只对工作区成立，浮层每次都是新的。
+@property (nonatomic, strong) NSMutableArray<Z7MiniController *> *miniControllers;
 /// 菜单栏状态图标。nil 表示当前不显示。
 @property (nonatomic, strong) NSStatusItem *statusItem;
 @end
@@ -5460,7 +6018,17 @@ static NSString *UniqueArchivePath(NSString *dir, NSString *base, NSString *ext)
     // 系统会把两个窗口并成标签页、并把后建的空窗口顶在前面——用户看到的是一句
     // 「未打开归档」，以为双击没反应，而归档其实已经读出来了、只是躲在后台标签页里。
     // 实测（2026-09-24）就是这个现象。
-    if (self.windowControllers.count == 0) [self newWindowAndShow:YES];
+    // 只在「一个窗口都没有」时才补空窗口。启动时带着归档进来的话，
+    // openURLs: 已经弹出了 Mini 浮层——此时再开一个空工作区，
+    // 用户看到的是「未打开归档」，而真正的内容在小窗里。
+    //
+    // 再顺延一个 runloop：`application:openURLs:` 在部分启动路径上晚于
+    // didFinishLaunching 到达，同步判断会误以为「没有窗口」而多开一个空的。
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (self.windowControllers.count == 0 && self.miniControllers.count == 0) {
+            [self newWindowAndShow:YES];
+        }
+    });
     [NSApp activateIgnoringOtherApps:YES];
 }
 
@@ -5477,6 +6045,12 @@ static NSString *UniqueArchivePath(NSString *dir, NSString *base, NSString *ext)
 {
     if (!_windowControllers) _windowControllers = [NSMutableArray array];
     return _windowControllers;
+}
+
+- (NSMutableArray<Z7MiniController *> *)miniControllers
+{
+    if (!_miniControllers) _miniControllers = [NSMutableArray array];
+    return _miniControllers;
 }
 
 - (Z7WindowController *)newWindowAndShow:(BOOL)show
@@ -5521,12 +6095,48 @@ static NSString *UniqueArchivePath(NSString *dir, NSString *base, NSString *ext)
 - (void)openArchive:(NSString *)path fromFinder:(BOOL)fromFinder
 {
     if (!path.length) return;
+
+    // 从访达双击/拖到图标上：ArcZip 的第一层界面是 Mini 浮层，不是完整窗口。
+    // 只有用户主动「打开归档…」或从菜单栏/程序坞进来时才直接给工作区。
+    if (fromFinder) {
+        [self openMiniForPath:path];
+        return;
+    }
     Z7WindowController *existing = [self vacantWindowController];
     Z7WindowController *wc = existing ?: [self newWindowAndShow:NO];
     if (fromFinder && !existing) [self placeWindowNearPointer:wc.window];
     [wc showWindow:nil];
     [wc.window makeKeyAndOrderFront:nil];
     [wc.vc openArchive:path];
+}
+
+/// 弹出 Mini 浮层。每次都是新实例：浮层是「看一眼就走」的界面，复用同一个
+/// 会让上一个归档的内容在动画里闪一下。
+- (void)openMiniForPath:(NSString *)path
+{
+    Z7MiniController *mini = [[Z7MiniController alloc] initWithArchivePath:path];
+    __weak AppDelegate *weakSelf = self;
+    mini.onClose = ^(Z7MiniController *m) { [weakSelf.miniControllers removeObject:m]; };
+    mini.onExpand = ^(NSString *arc, NSString *dir) {
+        [weakSelf openWorkspaceForArchive:arc directory:dir];
+    };
+    [self.miniControllers addObject:mini];
+    [mini presentNearPointer];
+    [mini reloadArchive];
+}
+
+/// Mini 的「放大」：把归档交给完整工作区，并继承当前所在目录。
+/// 先找空窗口复用，没有才新建——与从访达拖归档进来时同一套规则。
+- (void)openWorkspaceForArchive:(NSString *)path directory:(NSString *)directory
+{
+    Z7WindowController *existing = [self vacantWindowController];
+    Z7WindowController *wc = existing ?: [self newWindowAndShow:YES];
+    [wc showWindow:nil];
+    [wc.window makeKeyAndOrderFront:nil];
+    [wc.vc openArchive:path thenRun:^(BOOL ok) {
+        // 目录要等归档建好树之后才能定位；openArchive 的回调正好是那个时机。
+        if (ok && directory.length) [wc.vc browseToPath:directory];
+    }];
 }
 
 - (void)placeWindowNearPointer:(NSWindow *)w

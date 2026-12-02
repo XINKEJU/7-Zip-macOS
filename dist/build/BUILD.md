@@ -948,6 +948,90 @@ XXX 就得能通过同一套体检，否则等于骗人（`objc_test` 里已写�
 敏感且忽略扩展名**，所以 `CON.txt` 也非法）、结尾的点或空格（Windows 会静默去掉，
 结果与用户看到的名字不一致）、以及超过 255 个 UTF-16 码元。
 
+### 坑点 38：`NSBrowser` 有两条互斥的代理路线，混用会在**窗口挂载时**崩溃
+
+要做 Finder 那样的分栏视图，`NSBrowser` 是最省事的选择——但它的代理接口有两套，
+而且报错方式很不友好：
+
+| 路线 | 需要实现 | 限制 |
+|---|---|---|
+| 矩阵代理（经典） | `browser:numberOfRowsInColumn:` + `browser:willDisplayCell:atRow:column:` | **禁止 `setRowHeight:`** |
+| 条目代理（10.6+） | `browser:numberOfChildrenOfItem:` + `child:ofItem:` + `isLeafItem:` + `objectValueForItem:` | 本机实测未被采用 |
+
+混用的表现不是「渲染不对」而是**启动即崩**：
+
+```
+*** Terminating app due to uncaught exception 'NSInternalInconsistencyException',
+reason: 'setRowHeight: is not supported for browsers with matrix delegates.'
+```
+
+抛出点在 `-[NSWindow setContentViewController:]` 的调用栈里，看堆栈完全不像浏览器的
+问题——实际原因是 `loadView` 里给 browser 设了行高，而那时代理已经按矩阵路线被选中。
+
+两条可用的结论：
+
+1. **只实现矩阵代理这一套**（本项目的做法）。行高交给 cell 自己决定，不要碰
+   `rowHeight`；`willDisplayCell:` 里顺手把节点塞进 `cell.representedObject`，
+   选中时就能反查，不必按行号去猜层级。
+2. **条目代理路线在本机没有生效**：只实现 `numberOfChildrenOfItem:` 等四个方法时，
+   NSBrowser 直接拒绝服务并打印
+   `Illegal NSBrowser delegate ... Must implement browser:willDisplayCell:atRow:column: and
+   either browser:numberOfRowsInColumn: or browser:createRowsForColumn:inMatrix:`，
+   界面上则是「有列、没有行」。既然两套都要 `willDisplayCell:`，就不必再试条目路线。
+
+⚠️ 分栏里的图标必须按**行内尺寸**取（本项目 15 pt）。拿图标视图那套 38/44 pt 的
+符号塞进 17 pt 的行里，结果是相邻行被糊成一片黑块——看上去像「图标渲染坏了」，
+其实是尺寸不匹配。
+
+### 坑点 39：`setFrameAutosaveName:` 在「什么都没恢复」时也返回 YES
+
+改窗口默认尺寸时，惯用写法是：
+
+```objc
+if (![w setFrameAutosaveName:@"SomeKey"]) {
+    [w setContentSize:NSMakeSize(1000, 640)];
+    [w center];
+}
+```
+
+在本机这条判断**永远不成立**：即使持久域里根本没有这个键，`setFrameAutosaveName:`
+也返回 `YES`（它表示「名字已登记」，不是「框架已恢复」）。于是新默认尺寸从未生效，
+窗口停在 `contentMinSize` 上——实测把最小尺寸改成 720×460 后，窗口就是 720×460，
+看起来像「默认值改了没用」，实际是那段赋值根本没跑。
+
+正确做法是直接查持久域：
+
+```objc
+NSDictionary *domain = [[NSUserDefaults standardUserDefaults]
+                        persistentDomainForName:[NSBundle mainBundle].bundleIdentifier ?: @""];
+BOOL hadSaved = [domain[frameKey] isKindOfClass:[NSString class]];
+[w setFrameAutosaveName:frameKey];
+if (!hadSaved) { [w setContentSize:NSMakeSize(1000, 640)]; [w center]; }
+```
+
+配套 reminder：**改默认尺寸必须换键名**（这里从 `7ZipMainWindow2` 换到
+`7ZipMainWindow3`），否则历史 frame 会盖掉新默认值——见坑点 7 的第 1 条。
+
+### 坑点 40：`NSCollectionViewItem` 不是视图，`updateTrackingAreas` 不在它身上
+
+图标视图的单元格要做悬停高亮时，直觉是给 item 重写 `updateTrackingAreas`——编译
+不过：`NSCollectionViewItem` 是 `NSResponder` 的子类，不是 `NSView`，那个方法属于
+**item.view**。
+
+可用的写法是把轨道建在 `item.view` 上、`owner` 指向 item 自己：
+
+```objc
+NSTrackingArea *area = [[NSTrackingArea alloc] initWithRect:NSZeroRect
+    options:(NSTrackingMouseEnteredAndExited | NSTrackingActiveInKeyWindow |
+             NSTrackingInVisibleRect)
+      owner:self userInfo:nil];
+[self.view addTrackingArea:area];
+```
+
+`NSTrackingInVisibleRect` 在这里是必需的：单元格会被复用，按固定矩形建轨道会在
+滚动后落到错误的位置；带这个标志时矩形由 AppKit 按可见区域自动维护，也不必在
+每次复用时重建（重建容易叠层，导致一次移动收到多次 `mouseEntered:`）。
+
 ## 二·补：内嵌引擎库的构建顺序
 
 应用依赖三个产物，顺序固定：

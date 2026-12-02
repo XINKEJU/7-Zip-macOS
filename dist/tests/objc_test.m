@@ -28,6 +28,8 @@
 #import "Z7HoverPreview.h"
 #import "Z7Flow.h"
 #import "Z7PurposePresets.h"
+#import "Z7Theme.h"
+#import "Z7Keychain.h"
 #include "mini_rar.h"
 
 static int g_pass = 0;
@@ -1134,6 +1136,37 @@ int main(int argc, const char *argv[]) {
             [clock fireAll];
             PumpMainRunLoop(0.3);
             ok(presenter.shows == 3 && requested == 11, @"只展示最后停留的那一行");
+        }
+
+
+        printf("\n== V. 面包屑与尺寸文本 ==\n");
+        {
+            NSArray<NSArray<NSString *> *> *root = Z7CrumbsForPath(@"照片集.zip", @"");
+            ok(root.count == 1, @"根目录只有一项面包屑");
+            ok([root[0][0] isEqualToString:@"照片集.zip"] && [root[0][1] isEqualToString:@""],
+               @"根面包屑的显示名是归档名、路径为空");
+
+            NSArray<NSArray<NSString *> *> *deep = Z7CrumbsForPath(@"照片集.zip", @"照片集/自然");
+            ok(deep.count == 3, @"两级目录给出三段面包屑");
+            ok([deep[1][0] isEqualToString:@"照片集"] && [deep[1][1] isEqualToString:@"照片集"],
+               @"第一段路径就是目录名");
+            ok([deep[2][0] isEqualToString:@"自然"] && [deep[2][1] isEqualToString:@"照片集/自然"],
+               @"最后一段携带完整路径（点击它要能直接跳过去）");
+
+            // 末尾斜杠：有些归档的目录条目带 '/', 不能因此多出一段空面包屑。
+            NSArray<NSArray<NSString *> *> *slash = Z7CrumbsForPath(@"a.zip", @"x/y/");
+            ok(slash.count == 3, @"末尾斜杠不产生空段");
+
+            ok([Z7FormatBytes(881) isEqualToString:@"881 B"], @"小于 1 KB 用字节");
+            ok([Z7FormatBytes(1024) isEqualToString:@"1.0 KB"], @"1 KB 保留一位小数");
+            ok([Z7FormatBytes(1024 * 200) isEqualToString:@"200 KB"], @"两位以上整数 KB 不带小数");
+            ok([Z7FormatBytes(523ull * 1024 * 1024) isEqualToString:@"523 MB"], @"MB 量级");
+            ok([Z7FormatBytes((unsigned long long)(5.8 * 1024 * 1024)) isEqualToString:@"5.8 MB"],
+               @"个位数 MB 保留一位小数（与列表右侧一致）");
+
+            // 服务名一旦改动，旧密码条目就再也读不到——这也是断言它的理由。
+            ok([Z7KeychainServiceName() isEqualToString:@"org.7-zip.macos"],
+               @"钥匙串服务名与 App 标识一致");
         }
 
         printf("\n== I. 错误路径 ==\n");
