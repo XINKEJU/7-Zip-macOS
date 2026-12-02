@@ -28,6 +28,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -1093,6 +1094,26 @@ public:
     if (map) slotToItem = *map;
   }
 
+  // ---- 改名模式（renameItems）----
+  // 没有磁盘输入条目：所有槽位要么原样复用旧条目（newProps=false），
+  // 要么是「仅换属性」的改名槽位（newData=false / newProps=true）。
+  // 改名槽位的属性由 GetProperty 从旧归档条目代理读取，仅 kpidPath 换成新值——
+  // 于是条目数据流原样复制，固实包不重压、加密条目不解密再加密。
+  void InitRename(const std::vector<SUpdatePair> *p, const std::vector<int> *map,
+                  const std::map<UInt32, std::string> *renames, IInArchive *oldArchive) {
+    static std::vector<SDirItem> kNoDiskItems;
+    _items = &kNoDiskItems;
+    if (p) pairs = *p;
+    if (map) slotToItem = *map;
+    if (renames) slotRename = *renames;
+    _oldArchive = oldArchive;
+  }
+
+  // 输出槽位 -> 新归档内路径（改名槽位专用）
+  std::map<UInt32, std::string> slotRename;
+  // 改名槽位代理读取旧属性用的归档接口（生命周期覆盖一次 UpdateItems 调用）
+  IInArchive *_oldArchive = NULL;
+
   // 输出槽位 -> _items 下标；返回 -1 表示复用旧条目
   int ItemIndexForSlot(UInt32 index) const {
     if (slotToItem.empty()) return (int)index;
@@ -1137,7 +1158,27 @@ Z7_COM7F_IMF(CUpdateCallback::GetProperty(UInt32 index, PROPID propID, PROPVARIA
   NCOM::CPropVariant prop;
   if (!_items) return E_INVALIDARG;
   const int ii = ItemIndexForSlot(index);
-  if (ii < 0) return S_OK; // 复用旧条目，引擎不应查询属性
+  if (ii < 0) {
+    // 改名槽位：属性从旧归档条目代理，仅路径换成新值、反条目强制为否。
+    // 数据不经过这里——GetStream 对 newData=false 的槽位不提供流。
+    const auto it = slotRename.find(index);
+    if (it != slotRename.end() && _oldArchive && index < pairs.size()) {
+      if (propID == kpidPath) {
+        prop = ToUString(it->second);
+      } else if (propID == kpidIsAnti) {
+        prop = false;
+      } else {
+        const UInt32 oldIdx = pairs[index].indexInArchive;
+        if (oldIdx != (UInt32)(Int32)-1) {
+          NCOM::CPropVariant oldProp;
+          if (_oldArchive->GetProperty(oldIdx, propID, &oldProp) == S_OK)
+            prop = oldProp;
+        }
+      }
+    }
+    prop.Detach(value);
+    return S_OK; // 其余复用槽位：引擎不应查询属性
+  }
   if ((size_t)ii >= _items->size()) return E_INVALIDARG;
   const SDirItem &di = (*_items)[(size_t)ii];
 
@@ -2968,6 +3009,181 @@ bool Archive::addItems(const std::vector<std::string> &utf8InputPaths,
     sprintf(buf, "更新完成：新增 %llu 个，替换 %llu 个，跳过 %llu 个",
             (unsigned long long)added, (unsigned long long)replaced,
             (unsigned long long)skipped);
+    cb->OnLog(LogLevel::Info, buf);
+  }
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// 归档内改名（包内直接编辑并回写的「改名」动作）
+//
+// 实现策略说明（重要）：
+//   走 update 协议的「仅换属性」槽位（newData=false / newProps=true），
+//   不走「解压 → 重建」——固实包里改名一个条目不应该触发整包重压，
+//   加密包里也不应该把已加密的数据解出来再压回去。属性由回调从旧条目
+//   代理（见 CUpdateCallback::GetProperty 的改名分支），只有路径字符串变了。
+//   注意这与 removeItems 的策略不同：删除必须动条目集合，7z handler 的
+//   anti 条目又静默失效（见下），只能重建；改名不动数据，可以走协议。
+// ---------------------------------------------------------------------------
+
+bool Archive::renameItems(const std::string &utf8OldArcPath, const std::string &utf8NewArcPath,
+                          const CompressionOptions &options, Callback *cb, std::string &error) {
+  error.clear();
+  if (!m_impl->archive) {
+    error = "归档未打开";
+    return false;
+  }
+
+  std::string oldPath = utf8OldArcPath, newPath = utf8NewArcPath;
+  while (oldPath.size() > 1 && oldPath[oldPath.size() - 1] == '/') oldPath.erase(oldPath.size() - 1);
+  while (newPath.size() > 1 && newPath[newPath.size() - 1] == '/') newPath.erase(newPath.size() - 1);
+  if (oldPath.empty() || newPath.empty()) {
+    error = "路径为空";
+    return false;
+  }
+  if (oldPath == newPath) return true;   // 同名：无事可做，按成功处理
+
+  CPasswordGuard pwGuard(options.password);
+
+  // 1. 收集受影响条目：目标本身 + 目录改名的全部后代（前缀替换）
+  bool oldFound = false;
+  bool newFound = false;
+  std::vector<std::pair<UInt32, std::string>> renames;   // (旧索引, 新完整路径)
+  for (UInt32 i = 0; i < m_impl->numItems; i++) {
+    ItemInfo it;
+    if (!getItem(i, it)) continue;
+    if (it.path == "[Content]") {
+      error = "该归档为单流容器，不支持改名";
+      return false;
+    }
+    const bool isTarget =
+        it.path == oldPath ||
+        (it.path.size() > oldPath.size() && it.path.compare(0, oldPath.size(), oldPath) == 0 &&
+         it.path[oldPath.size()] == '/');
+    const bool isNew =
+        it.path == newPath ||
+        (it.path.size() > newPath.size() && it.path.compare(0, newPath.size(), newPath) == 0 &&
+         it.path[newPath.size()] == '/');
+    if (isNew) newFound = true;
+    if (!isTarget) continue;
+    oldFound = true;
+    renames.push_back({i, newPath + it.path.substr(oldPath.size())});
+  }
+  if (!oldFound) {
+    error = "归档中没有找到条目：" + oldPath;
+    return false;
+  }
+  if (newFound) {
+    error = "归档中已存在同名条目：" + newPath;
+    return false;
+  }
+
+  // 2. 冲突校验：新路径不得与任何「不参与改名」的既有条目撞车。
+  //    按大小写不敏感比较——zip 与 APFS 的默认语义都是不敏感，敏感文件系统上
+  //    误判只是多一次拒绝，漏判却是静默覆盖条目。
+  for (UInt32 i = 0; i < m_impl->numItems; i++) {
+    bool renamed = false;
+    for (size_t k = 0; k < renames.size(); k++)
+      if (renames[k].first == i) { renamed = true; break; }
+    if (renamed) continue;
+    ItemInfo it;
+    if (!getItem(i, it)) continue;
+    const std::string lp = LowerAscii(it.path);
+    for (size_t k = 0; k < renames.size(); k++) {
+      if (LowerAscii(renames[k].second) == lp) {
+        error = "新名称与已有条目冲突：" + it.path;
+        return false;
+      }
+    }
+  }
+
+  // 3. 建立 update 槽位表
+  std::vector<CUpdateCallback::SUpdatePair> pairs;
+  std::vector<int> slotToItem;
+  std::map<UInt32, std::string> slotRename;
+  pairs.reserve(m_impl->numItems);
+  slotToItem.reserve(m_impl->numItems);
+  size_t renamedCount = 0;
+  for (UInt32 i = 0; i < m_impl->numItems; i++) {
+    CUpdateCallback::SUpdatePair p;
+    const std::pair<UInt32, std::string> *hit = NULL;
+    for (size_t k = 0; k < renames.size(); k++)
+      if (renames[k].first == i) { hit = &renames[k]; break; }
+    if (hit) {
+      p.newData = false;
+      p.newProps = true;
+      p.indexInArchive = i;
+      slotRename[(UInt32)pairs.size()] = hit->second;
+      renamedCount++;
+    } else {
+      p.newData = false;
+      p.newProps = false;
+      p.indexInArchive = i;
+    }
+    pairs.push_back(p);
+    slotToItem.push_back(-1);
+  }
+
+  // 4. 复用既有处理器取得 IOutArchive（与 addItems 相同）
+  CMyComPtr<IOutArchive> outArchive;
+  if (m_impl->archive->QueryInterface(IID_IOutArchive, (void **)&outArchive) != S_OK ||
+      !outArchive) {
+    error = "该归档格式不支持写入（改名），请改用新建归档";
+    return false;
+  }
+  CompressionOptions opts = options;
+  // 原归档若为文件名加密（-mhe），改名后必须还是 -mhe：改名不该降级机密性。
+  if (m_impl->headerEncrypted) {
+    opts.hasEncryptHeader = true;
+    opts.encryptHeader = true;
+  }
+  if (!ApplyCompressionOptions(outArchive, opts, LowerAscii(m_impl->formatName), error))
+    return false;
+
+  // 5. 写临时文件
+  const std::string tmpPath = m_impl->path + ".rename.tmp";
+  unlink(tmpPath.c_str());
+
+  CUpdateCallback *upSpec = new CUpdateCallback;
+  CMyComPtr<IArchiveUpdateCallback2> holder(upSpec);
+  upSpec->cb = cb;
+  upSpec->password = pwGuard.get();
+  upSpec->InitRename(&pairs, &slotToItem, &slotRename, m_impl->archive);
+
+  HRESULT hr = E_FAIL;
+  {
+    COutFileStream *outSpec = new COutFileStream;
+    CMyComPtr<IOutStream> outHolder(outSpec);
+    if (!outSpec->Create_ALWAYS(ToFString(tmpPath))) {
+      error = "无法创建临时归档文件：" + tmpPath;
+      return false;
+    }
+    hr = outArchive->UpdateItems(outHolder, (UInt32)pairs.size(), holder);
+  }
+  BurnString(upSpec->password);
+
+  // 6. 关闭读取端——必须先释放对原文件的引用，随后才能安全替换
+  m_impl->archive->Close();
+  m_impl->archive.Release();
+  m_impl->stream.Release();
+  m_impl->numItems = 0;
+
+  if (hr != S_OK) {
+    unlink(tmpPath.c_str());
+    const char *t = HRReason(hr);
+    error = t ? std::string(t) : ("改名失败（" + HRText(hr) + "）");
+    return false;
+  }
+  if (rename(tmpPath.c_str(), m_impl->path.c_str()) != 0) {
+    unlink(tmpPath.c_str());
+    error = "无法替换原归档文件：" + m_impl->path;
+    return false;
+  }
+
+  if (cb) {
+    char buf[160];
+    sprintf(buf, "改名完成：%llu 个条目随「%s」更新",
+            (unsigned long long)renamedCount, oldPath.c_str());
     cb->OnLog(LogLevel::Info, buf);
   }
   return true;

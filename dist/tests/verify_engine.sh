@@ -734,6 +734,139 @@ else
 fi
 
 # ---------------------------------------------------------------------------
+head1 "12.5 改名模式（update 协议「仅换属性」槽位）"
+
+# 走 newData=false / newProps=true 槽位：条目数据原样复制——固实包不重压、
+# 加密数据不解密再加密、-mhe 保留。目录改名时后代随前缀替换。
+REN="$WORK/ren"; rm -rf "$REN"; mkdir -p "$REN/s/d1" "$REN/s/d2"
+printf 'alpha\n' > "$REN/s/d1/a.txt"
+printf 'beta\n'  > "$REN/s/d1/b.txt"
+printf 'gamma\n' > "$REN/s/d2/c.txt"
+printf 'delta\n' > "$REN/s/root.txt"
+ln -s a.txt "$REN/s/d1/link.txt"
+
+# 12.5.1 单文件改名：旧名消失、新名出现、其余条目原样、内容一致
+"$T" create 7z "$REN/a.7z" "$REN/s/d1" "$REN/s/d2" "$REN/s/root.txt" --level 1 >/dev/null 2>&1
+"$T" rename "$REN/a.7z" "d1/a.txt" "d1/renamed.txt" >/dev/null 2>&1
+if ! arcnames "$REN/a.7z" | grep -q '^d1/a\.txt$' \
+   && arcnames "$REN/a.7z" | grep -q '^d1/renamed\.txt$' \
+   && arcnames "$REN/a.7z" | grep -q '^d1/b\.txt$' \
+   && arcnames "$REN/a.7z" | grep -q '^root\.txt$'; then
+    ok "改名单文件：新名出现、旧名消失、其余条目保留"
+else
+    bad "改名单文件结果不正确（$(arcnames "$REN/a.7z" | tr '\n' ' ')）"
+fi
+"$Z" t "$REN/a.7z" >/dev/null 2>&1 && ok "改名后的归档通过 7zz 完整性校验" \
+    || bad "改名后的归档校验失败"
+rm -rf "$REN/x1"
+"$T" extract "$REN/a.7z" "$REN/x1" >/dev/null 2>&1
+if cmp -s "$REN/s/d1/a.txt" "$REN/x1/d1/renamed.txt" \
+   && cmp -s "$REN/s/d1/b.txt" "$REN/x1/d1/b.txt"; then
+    ok "改名后条目内容逐字节一致"
+else
+    bad "改名后条目内容不一致"
+fi
+
+# 12.5.2 目录改名：后代随前缀级联替换
+"$T" rename "$REN/a.7z" "d1" "top" >/dev/null 2>&1
+if arcnames "$REN/a.7z" | grep -q '^top/renamed\.txt$' \
+   && arcnames "$REN/a.7z" | grep -q '^top/b\.txt$' \
+   && ! arcnames "$REN/a.7z" | grep -q '^d1'; then
+    ok "目录改名：后代条目随前缀级联替换"
+else
+    bad "目录改名未级联（$(arcnames "$REN/a.7z" | tr '\n' ' ')）"
+fi
+
+# 12.5.3 固实包改名：数据不得重压——未改名条目的 CRC 不变，
+#       归档体积只允许文件名字符串带来的头部微差（改名 d1/a.txt→d1/aa.txt 长 1 字节）。
+"$T" create 7z "$REN/solid.7z" "$REN/s/d1" "$REN/s/d2" --level 9 >/dev/null 2>&1
+size_before=$(wc -c < "$REN/solid.7z" | tr -d ' ')
+crc_before=$("$Z" l -slt "$REN/solid.7z" 2>/dev/null | awk -F' = ' '/^Path = d1\/b.txt/{f=1} f&&/^CRC/{print $2; exit}')
+"$T" rename "$REN/solid.7z" "d1/a.txt" "d1/aa.txt" >/dev/null 2>&1
+size_after=$(wc -c < "$REN/solid.7z" | tr -d ' ')
+crc_after=$("$Z" l -slt "$REN/solid.7z" 2>/dev/null | awk -F' = ' '/^Path = d1\/b.txt/{f=1} f&&/^CRC/{print $2; exit}')
+delta=$((size_after - size_before))
+if [ -n "$crc_before" ] && [ "$crc_before" = "$crc_after" ] && [ "$delta" -ge 0 ] && [ "$delta" -le 4 ]; then
+    ok "固实包改名：数据原样复制（未改名条目 CRC 不变，体积差 ${delta} 字节仅为头部）"
+else
+    bad "固实包改名触发了重压（体积 $size_before -> $size_after，CRC $crc_before -> $crc_after）"
+fi
+
+# 12.5.4 加密（-mhe）包改名：错密码拒绝、对密码成功、头部加密保留
+"$T" create 7z "$REN/e.7z" "$REN/s/d1" "$REN/s/d2" "$REN/s/root.txt" \
+      --password 'Pw-改名456' --encryptheader on --level 1 >/dev/null 2>&1
+if "$T" rename "$REN/e.7z" "root.txt" "root2.txt" --password 'WrongPw' >/dev/null 2>&1; then
+    bad "加密归档用错误密码改名竟然成功"
+else
+    ok "加密归档用错误密码改名被拒绝"
+fi
+if "$T" rename "$REN/e.7z" "root.txt" "root2.txt" --password 'Pw-改名456' >/dev/null 2>&1; then
+    ok "加密归档用正确密码改名成功"
+else
+    bad "加密归档用正确密码改名失败"
+fi
+if "$Z" l "$REN/e.7z" 2>/dev/null | grep -q 'd1/'; then
+    bad "改名后文件名加密丢失（无密码即可列出条目名）"
+else
+    ok "改名后归档仍保持文件名加密（7zz 无密码列不出条目名）"
+fi
+rm -rf "$REN/x2"
+if "$T" extract "$REN/e.7z" "$REN/x2" --password 'Pw-改名456' >/dev/null 2>&1 \
+   && [ -f "$REN/x2/root2.txt" ] && [ ! -e "$REN/x2/root.txt" ]; then
+    ok "改名后的加密归档可用原密码解出且新名生效"
+else
+    bad "改名后的加密归档解压结果不正确"
+fi
+
+# 12.5.5 容器格式保持：zip / tar 改名后仍是原格式且校验通过
+"$T" create zip "$REN/a.zip" "$REN/s/d1" "$REN/s/root.txt" --level 1 >/dev/null 2>&1
+"$T" rename "$REN/a.zip" "d1/a.txt" "d1/renamed.txt" >/dev/null 2>&1
+if "$Z" l "$REN/a.zip" 2>/dev/null | grep -qi '^Type = zip' \
+   && arcnames "$REN/a.zip" | grep -q '^d1/renamed\.txt$'; then
+    ok "zip 改名：容器格式保持且新名生效"
+else
+    bad "zip 改名结果不正确"
+fi
+"$T" create tar "$REN/a.tar" "$REN/s/d1" "$REN/s/root.txt" >/dev/null 2>&1
+"$T" rename "$REN/a.tar" "d1/a.txt" "d1/z.txt" >/dev/null 2>&1
+if "$Z" l "$REN/a.tar" 2>/dev/null | grep -qi '^Type = tar' \
+   && arcnames "$REN/a.tar" | grep -q '^d1/z\.txt$'; then
+    ok "tar 改名：容器格式保持且新名生效"
+else
+    bad "tar 改名结果不正确"
+fi
+
+# 12.5.6 符号链接改名后必须仍是链接且目标不变
+"$T" create 7z "$REN/ls.7z" "$REN/s/d1" --level 1 >/dev/null 2>&1
+"$T" rename "$REN/ls.7z" "d1/link.txt" "d1/lk2.txt" >/dev/null 2>&1
+rm -rf "$REN/x3"
+"$T" extract "$REN/ls.7z" "$REN/x3" >/dev/null 2>&1
+if [ -L "$REN/x3/d1/lk2.txt" ] && [ "$(readlink "$REN/x3/d1/lk2.txt")" = "a.txt" ]; then
+    ok "符号链接改名后仍为链接且目标不变"
+else
+    bad "符号链接改名后丢失或退化为普通文件"
+fi
+
+# 12.5.7 非法改名必须被拒绝：条目不存在 / 新名与既有条目冲突 / 大小写不敏感冲突
+if "$T" rename "$REN/a.7z" "no/such.txt" "x.txt" >/dev/null 2>&1; then
+    bad "改名不存在的条目竟然成功"
+else
+    ok "改名不存在的条目被拒绝"
+fi
+if "$T" rename "$REN/a.7z" "top/b.txt" "d2/c.txt" >/dev/null 2>&1; then
+    bad "改名成已有条目名竟然成功"
+else
+    ok "改名与既有条目冲突被拒绝"
+fi
+# 大小写不敏感冲突：改到「另一个既有条目名只差大小写」必须被拒绝。
+# 注意「改自己条目名的大小写」（如 a.txt → A.TXT）是合法用例，不在拒绝之列。
+if "$T" rename "$REN/a.7z" "top/b.txt" "D2/C.TXT" >/dev/null 2>&1; then
+    bad "大小写不敏感冲突未被拒绝"
+else
+    ok "大小写不敏感的新名冲突被拒绝"
+fi
+
+# ---------------------------------------------------------------------------
 head1 "13. 容器级联与进入内层归档"
 
 CAS="$WORK/cascade"

@@ -590,6 +590,7 @@ typedef NS_ENUM(NSInteger, Z7TaskKind) {
     Z7TaskKindCreate,
     Z7TaskKindAdd,
     Z7TaskKindRemove,
+    Z7TaskKindRename,
 };
 
 @interface Z7Task : NSObject <Z7Callback>
@@ -602,6 +603,8 @@ typedef NS_ENUM(NSInteger, Z7TaskKind) {
 @property (nonatomic, copy) NSString *destDir;              // extract
 @property (nonatomic, copy) NSArray<NSString *> *inputPaths; // create / add
 @property (nonatomic, copy) NSArray<NSString *> *arcPaths;   // remove
+/// 归档内改名的目标路径（rename）；旧路径在 arcPaths[0]
+@property (nonatomic, copy) NSString *renameNewPath;
 @property (nonatomic, strong) Z7CompressionOptions *options;
 @property (nonatomic, assign) BOOL replaceExisting;
 @property (nonatomic, assign) BOOL testMode;
@@ -744,6 +747,7 @@ typedef NS_ENUM(NSInteger, Z7TaskKind) {
         case Z7TaskKindCreate:   ok = [self runCreate:&localError];  break;
         case Z7TaskKindAdd:      ok = [self runAdd:&localError];     break;
         case Z7TaskKindRemove:   ok = [self runRemove:&localError];  break;
+        case Z7TaskKindRename:   ok = [self runRename:&localError];  break;
     }
 
     [self stopWatchdog];
@@ -866,6 +870,58 @@ typedef NS_ENUM(NSInteger, Z7TaskKind) {
     return [a removePaths:self.arcPaths options:self.options callback:self error:error];
 }
 
+/// 归档内改名：走引擎 update 协议「仅换属性」槽位，条目数据原样复制——
+/// 固实包不重压、加密数据不解密再加密。引擎写临时文件成功后原子替换原包。
+- (BOOL)runRename:(NSError **)error
+{
+    Z7Archive *a = [Z7Archive openPath:self.archivePath
+                              password:(self.options.password.length ? self.options.password : nil)
+                              callback:self error:error];
+    if (!a) return NO;
+    self.archive = a;
+    NSString *oldPath = self.arcPaths.firstObject;
+    if (oldPath.length == 0 || self.renameNewPath.length == 0) {
+        if (error) *error = [NSError errorWithDomain:Z7ErrorDomain code:-1 userInfo:
+                              @{NSLocalizedDescriptionKey: @"改名路径为空"}];
+        return NO;
+    }
+    return [a renameItem:oldPath toPath:self.renameNewPath
+                 options:self.options
+                callback:self
+                   error:error];
+}
+
+@end
+
+#pragma mark - 包内编辑会话（外部程序编辑 → 自动回写）
+
+/// 一个正在被外部程序编辑的包内条目。
+///
+/// 生命周期：条目解到受管暂存目录（Z7TempRegistry，进程退出统一回收）→
+/// 交给默认应用 → 本会话按固定节拍轮询暂存文件的 size + mtime：
+///   * 与基线不同 → 记下脏值；脏值连续 2 拍稳定才回写——避免截到外部程序
+///     写了一半的文件，也避免「我们的回写自己触发自己」；
+///   * 回写走 addItems replaceExisting（update 协议），其余条目原样保留；
+///   * 归档正在执行别的任务时跳过本拍，下一拍再试；
+///   * 浏览到别的归档（含嵌套包内层）时暂停比对，回到所属归档自动恢复；
+///   * 窗口关闭时由 Z7WindowController 显式 stop。
+/// 临时文件用完不主动删：用户可能随时切回编辑器再改一次，留给
+/// Z7TempRegistry 在进程退出时统一回收。
+@interface Z7EditSession : NSObject
+@property (nonatomic, copy) NSString *archivePath;      // 所属归档（磁盘路径）
+@property (nonatomic, copy) NSString *entryPath;        // 条目在归档内的完整路径
+@property (nonatomic, copy) NSString *stagePath;        // 暂存文件（含父目录结构）
+@property (nonatomic, copy) NSString *addInputPath;     // 回写时 addItems 的输入路径
+@property (nonatomic, assign) unsigned long long baselineSize;
+@property (nonatomic, assign) NSTimeInterval baselineMtime;
+@property (nonatomic, assign) unsigned long long dirtySize;
+@property (nonatomic, assign) NSTimeInterval dirtyMtime;
+@property (nonatomic, assign) NSInteger dirtyStable;    // 脏值连续稳定的节拍数
+@property (nonatomic, assign) BOOL dirty;
+@property (nonatomic, strong) NSTimer *timer;
+@end
+
+@implementation Z7EditSession
 @end
 
 #pragma mark - 可响应空格/删除键的 outline view（§6.4 / §6.5）
@@ -1290,6 +1346,8 @@ typedef NS_ENUM(NSInteger, Z7WorkspaceView) {
 /// 存活、用完即清（§8.2），后者是新建归档时的加密口令。
 @property (nonatomic, copy) NSString *openPassword;
 @property (nonatomic, assign) BOOL archiveHeaderEncrypted;
+/// 包内编辑会话（外部程序编辑 → 自动回写），见 Z7EditSession。
+@property (nonatomic, strong) NSMutableArray<Z7EditSession *> *editSessions;
 @property (nonatomic, strong) NSArray<Z7Node *> *roots;
 @property (nonatomic, strong) NSArray<Z7Node *> *displayRoots; // 搜索结果时扁平列表
 @property (nonatomic, assign) BOOL filtering;
@@ -1368,6 +1426,9 @@ typedef NS_ENUM(NSInteger, Z7WorkspaceView) {
     // 轮询搜索框的定时器由 runloop 持有，不随控制器一起走——不显式停掉，关掉的
     // 窗口会留下一个每 0.15 秒空转一次的定时器。
     [_searchPollTimer invalidate];
+    // 编辑会话的定时器持有 self：正常路径由 Z7WindowController.windowWillClose
+    // 停掉，这里是兜底（控制器先于窗口关闭释放的次序不能依赖）。
+    for (Z7EditSession *s in [_editSessions copy]) [self stopEditSession:s];
 }
 
 - (void)loadView
@@ -1387,6 +1448,7 @@ typedef NS_ENUM(NSInteger, Z7WorkspaceView) {
     self.subtitlePercent = NSNotFound;
     self.roots = @[];
     self.displayRoots = @[];
+    self.editSessions = [NSMutableArray array];
     [self buildCompressionControls];
     [self buildTreeAndEmptyState];
     [self buildWorkspaceChrome];
@@ -4199,12 +4261,17 @@ static const NSUInteger kZ7LogCharLimit = 200000;
     if (a == @selector(doExtract:) || a == @selector(doExtractSelection:) ||
         a == @selector(doTest:) || a == @selector(doAdd:) || a == @selector(doDelete:) ||
         a == @selector(doPreview:) ||
+        // 包内改写共用同一条判据：归档已打开且当前没有任务在跑。
+        // 更细的只读门禁（分卷 / 只读格式 / 嵌套包）在动作入口里给出原因，
+        // 菜单项保持可点——用户点一下才知道为什么不行，比灰着猜要直接。
+        a == @selector(doRenameEntry:) || a == @selector(doEditExternally:) ||
         // 右键菜单里的整档命令共用同一条判据：归档已打开且当前没有任务在跑。
         a == @selector(revealArchiveInFinder:) || a == @selector(reloadArchive:)) {
         return self.archivePath != nil && self.current == nil;
     }
-    // 编辑菜单里的剪切 / 粘贴在本应用没有落点：归档条目不能就地改名，归档也不
-    // 接受粘贴。留着它们全亮会让用户以为功能坏了——禁用才是诚实的界面。
+    // 编辑菜单里的剪切 / 粘贴在本应用没有落点：归档不接受粘贴，剪切与删除语义
+    // 重复（删除走右键菜单与工具栏）。留着它们全亮会让用户以为功能坏了——
+    // 禁用才是诚实的界面。
     // 日志抽屉或搜索框获得焦点时走的是文本视图自己的 target，不经过这里。
     if (a == @selector(cut:) || a == @selector(paste:)) return NO;
     if (a == @selector(copy:)) return [self selectedNodes].count > 0;
@@ -4813,10 +4880,18 @@ static const NSUInteger kZ7LogCharLimit = 200000;
 
 /// 用系统默认应用打开选中的条目。先解到临时目录再交给 LaunchServices：
 /// 归档内的条目没有真实路径，不落一份临时文件就无法交给外部应用。
+///
+/// 可写归档里的文件条目走「编辑会话」：打开即监视，保存即回写（ArcZip 的
+/// 「替换内容自动写回原包」）。不可写场景（嵌套包内层 / 分卷 / 只读格式）
+/// 退回纯打开——解出来看，不回写。
 - (void)openSelectionExternally
 {
     Z7Node *n = [self selectedNodes].firstObject;
     if (!n) return;
+    if (!n.isDirectory && [self writebackBlockReason] == nil) {
+        [self startEditSessionForNode:n];
+        return;
+    }
     [self extractNodeToTemp:n then:^(NSString *path) {
         NSURL *u = [NSURL fileURLWithPath:path];
         if ([[NSWorkspace sharedWorkspace] openURL:u]) {
@@ -5064,6 +5139,270 @@ static const NSUInteger kZ7LogCharLimit = 200000;
             [me appendLog:[msg stringByAppendingString:@"\n"]];
         }
     }];
+}
+
+#pragma mark 包内改写（改名 / 编辑回写）
+
+/// 当前归档能否执行包内改写（改名 / 替换内容）。返回 nil 表示可写，
+/// 否则返回给用户看的拒绝原因。所有改写入口都先过这道门。
+- (NSString *)writebackBlockReason
+{
+    if (!self.archivePath.length) return @"尚未打开归档";
+    if (self.current) return @"已有任务在执行";
+    // 嵌套包的内层是临时文件：写回去会在退回外层时被丢掉，用户的修改
+    // 看起来「成功」了却根本没进真正的归档——这比直接拒绝危险得多。
+    if (self.nestedStack.count) return @"嵌套包内的改动不会写回外层包，请先退回外层";
+    if (Z7FileKindIsSplitVolumeName(self.archivePath.lastPathComponent))
+        return @"分卷压缩包不支持在包内改写";
+    if (!Z7FileKindSupportsWriteback(self.archivePath.lastPathComponent))
+        return @"该格式不支持在包内改写";
+    return nil;
+}
+
+/// 「改名…」：sheet 输入新名，走引擎 update 协议单次通过（数据不重压）。
+- (void)doRenameEntry:(id)sender
+{
+    Z7Node *n = [self selectedNodes].firstObject;
+    if (!n) { NSBeep(); [self showStatus:@"请先选择要改名的条目"]; return; }
+    NSString *block = [self writebackBlockReason];
+    if (block) { NSBeep(); [self showStatus:block]; return; }
+
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.messageText = n.isDirectory ? @"重命名文件夹" : @"重命名";
+    alert.informativeText = n.isDirectory
+        ? @"文件夹内的全部条目将随前缀改名，条目数据不会重新压缩。"
+        : @"条目数据原样保留，不重新压缩。";
+    NSTextField *field = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 260, 24)];
+    field.stringValue = n.name;
+    alert.accessoryView = field;
+    alert.window.initialFirstResponder = field;
+    [alert addButtonWithTitle:@"改名"];
+    [alert addButtonWithTitle:@"取消"];
+
+    while (YES) {
+        if ([alert runModal] != NSAlertFirstButtonReturn) return;
+        NSString *candidate = [field.stringValue stringByTrimmingCharactersInSet:
+                               [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (candidate.length == 0 || [candidate containsString:@"/"]) {
+            NSBeep();
+            alert.informativeText = @"名称不能为空，也不能包含“/”。";
+            continue;   // 同一个 sheet 原地重弹，输入保留
+        }
+        if ([candidate isEqualToString:n.name]) return;   // 名字没变
+        // 父路径沿用原条目：改名只动末段
+        NSString *parent = [n.path stringByDeletingLastPathComponent];
+        NSString *newPath = parent.length
+            ? [parent stringByAppendingPathComponent:candidate] : candidate;
+        [self performRenameEntry:n.path to:newPath];
+        return;
+    }
+}
+
+- (void)performRenameEntry:(NSString *)oldPath to:(NSString *)newPath
+{
+    Z7Task *t = [[Z7Task alloc] init];
+    t.kind = Z7TaskKindRename;
+    t.title = [NSString stringWithFormat:@"正在改名 %@", oldPath.lastPathComponent];
+    t.archivePath = self.archivePath;
+    t.arcPaths = @[oldPath];
+    t.renameNewPath = newPath;
+    // 改名要重写归档头（-mhe 归档还要重新加密头部），密码沿用打开时的输入
+    Z7CompressionOptions *opts = [self currentOptions];
+    opts.password = [self archivePassword];
+    t.options = opts;
+
+    __weak MainViewController *weakSelf = self;
+    NSString *reopen = self.archivePath;
+    [self runTask:t after:^(BOOL ok, NSError *error) {
+        MainViewController *me = weakSelf;
+        if (!me) return;
+        if (ok) {
+            [me showStatus:[NSString stringWithFormat:@"已改名为「%@」",
+                            newPath.lastPathComponent]];
+            [me appendLog:[NSString stringWithFormat:@"改名 %@ → %@\n", oldPath, newPath]];
+            // 归档已被原子替换，必须重新打开；沿用本次会话已有的密码
+            [me openArchive:reopen password:me.openPassword];
+        } else {
+            NSString *msg = [NSString stringWithFormat:@"改名失败：%@",
+                             error.localizedDescription];
+            [me showStatus:msg];
+            [me appendLog:[msg stringByAppendingString:@"\n"]];
+        }
+    }];
+}
+
+/// 「编辑…」：解出条目交给外部程序，保存后自动写回归档。
+- (void)doEditExternally:(id)sender
+{
+    Z7Node *n = [self selectedNodes].firstObject;
+    if (!n) { NSBeep(); [self showStatus:@"请先选择要编辑的条目"]; return; }
+    NSString *block = [self writebackBlockReason];
+    if (block) { NSBeep(); [self showStatus:block]; return; }
+    if (n.isDirectory) {
+        NSBeep();
+        [self showStatus:@"目录不能就地编辑，请解压后再处理"];
+        return;
+    }
+    [self startEditSessionForNode:n];
+}
+
+- (void)startEditSessionForNode:(Z7Node *)n
+{
+    // 同一条目已有会话：直接复用暂存文件（编辑器多半还开着它），别另起炉灶——
+    // 否则旧会话盯着的还是旧文件，外部程序保存到新文件上，回写就断了。
+    for (Z7EditSession *s in self.editSessions) {
+        if ([s.entryPath isEqualToString:n.path] &&
+            [s.archivePath isEqualToString:self.archivePath]) {
+            [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:s.stagePath]];
+            [self showStatus:[NSString stringWithFormat:
+                              @"继续编辑「%@」——保存后自动写回归档", n.name]];
+            return;
+        }
+    }
+
+    __weak MainViewController *weakSelf = self;
+    [self extractNodeToTemp:n then:^(NSString *produced) {
+        MainViewController *me = weakSelf;
+        if (!me) return;
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSString *stage = [[Z7TempRegistry shared] newDirectoryWithPrefix:@"z7edit" error:NULL];
+        if (!stage) { [me showStatus:@"无法创建暂存目录"]; return; }
+
+        // 暂存位复刻条目的父目录结构：addItems 以输入的末段作归档内路径，
+        // 要让「docs/readme.txt」命中原路径，就得把「docs」这个父目录一并
+        // 暂存出来，以父目录为回写输入。根级条目直接以暂存文件为输入。
+        NSString *dest = stage;
+        NSString *parent = [n.path stringByDeletingLastPathComponent];
+        NSString *addInput;
+        if (parent.length > 0 && ![parent isEqualToString:@"."]) {
+            dest = [stage stringByAppendingPathComponent:parent];
+            [fm createDirectoryAtPath:dest withIntermediateDirectories:YES
+                            attributes:nil error:NULL];
+            addInput = dest;
+        } else {
+            addInput = [stage stringByAppendingPathComponent:n.name];
+        }
+        NSString *staged = [dest stringByAppendingPathComponent:n.name];
+
+        NSError *err = nil;
+        if (![fm moveItemAtPath:produced toPath:staged error:&err] &&
+            ![fm copyItemAtPath:produced toPath:staged error:&err]) {
+            [me showStatus:[NSString stringWithFormat:@"无法暂存「%@」：%@",
+                            n.name, err.localizedDescription]];
+            return;
+        }
+
+        Z7EditSession *s = [[Z7EditSession alloc] init];
+        s.archivePath = me.archivePath;
+        s.entryPath = n.path;
+        s.stagePath = staged;
+        s.addInputPath = addInput;
+        [me recordEditBaseline:s];
+        [me.editSessions addObject:s];
+        s.timer = [NSTimer timerWithTimeInterval:1.5 target:me
+                                        selector:@selector(editPollTick:)
+                                        userInfo:s repeats:YES];
+        [[NSRunLoop mainRunLoop] addTimer:s.timer forMode:NSRunLoopCommonModes];
+        [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:staged]];
+        [me showStatus:[NSString stringWithFormat:
+                        @"正在编辑「%@」——保存后自动写回归档", n.name]];
+    }];
+}
+
+- (void)recordEditBaseline:(Z7EditSession *)s
+{
+    NSDictionary *attrs = [[NSFileManager defaultManager]
+                           attributesOfItemAtPath:s.stagePath error:NULL];
+    s.baselineSize = attrs.fileSize;
+    s.baselineMtime = attrs.fileModificationDate.timeIntervalSinceReferenceDate;
+    s.dirty = NO;
+    s.dirtyStable = 0;
+}
+
+- (void)editPollTick:(NSTimer *)timer
+{
+    Z7EditSession *s = timer.userInfo;
+    // 换了归档（含进入嵌套包内层）：暂停比对，回来自动恢复。销毁会丢用户
+    // 未回写的修改——宁可让会话多等几拍。
+    if (![s.archivePath isEqualToString:self.archivePath]) return;
+    if (self.current) return;   // 引擎忙：跳过本拍
+    NSDictionary *attrs = [[NSFileManager defaultManager]
+                           attributesOfItemAtPath:s.stagePath error:NULL];
+    if (!attrs) { s.dirty = NO; return; }   // 原子保存瞬间文件可能暂缺，当作没变
+
+    unsigned long long sz = attrs.fileSize;
+    NSTimeInterval mt = attrs.fileModificationDate.timeIntervalSinceReferenceDate;
+    if (sz == s.baselineSize && fabs(mt - s.baselineMtime) < 0.5) {
+        s.dirty = NO;
+        return;
+    }
+    if (s.dirty && sz == s.dirtySize && fabs(mt - s.dirtyMtime) < 0.5) {
+        s.dirtyStable++;
+    } else {
+        s.dirtySize = sz;
+        s.dirtyMtime = mt;
+        s.dirtyStable = 0;
+    }
+    s.dirty = YES;
+    // 连续 2 拍（≈3 秒）尺寸与修改时间都没再变：视为编辑器完成了本次保存。
+    // 只比一次就写回会截到写一半的文件；「我们自己的回写」只读暂存文件，
+    // 不会改它的 mtime，天然不会自我触发。
+    if (s.dirtyStable >= 2) {
+        s.dirty = NO;
+        [self writebackEditSession:s];
+    }
+}
+
+- (void)writebackEditSession:(Z7EditSession *)s
+{
+    if (self.current) return;   // 引擎忙：下个稳定拍再试
+    if (![s.archivePath isEqualToString:self.archivePath]) return;   // 纵深防御
+
+    Z7Task *t = [[Z7Task alloc] init];
+    t.kind = Z7TaskKindAdd;
+    t.title = [NSString stringWithFormat:@"正在写回「%@」",
+               s.stagePath.lastPathComponent];
+    t.archivePath = s.archivePath;
+    t.inputPaths = @[s.addInputPath];
+    t.replaceExisting = YES;    // 命中同名条目即替换，其余条目原样保留
+    Z7CompressionOptions *opts = [self currentOptions];
+    opts.password = [self archivePassword];
+    t.options = opts;
+
+    __weak MainViewController *weakSelf = self;
+    NSString *reopen = s.archivePath;
+    [self runTask:t after:^(BOOL ok, NSError *error) {
+        MainViewController *me = weakSelf;
+        if (!me) return;
+        if (ok) {
+            [me showStatus:[NSString stringWithFormat:@"已把「%@」的修改写回归档",
+                            s.stagePath.lastPathComponent]];
+            [me appendLog:[NSString stringWithFormat:@"包内编辑回写：%@（暂存 %@）\n",
+                           s.entryPath, s.stagePath.lastPathComponent]];
+            [me recordEditBaseline:s];
+            // 归档已被原子替换，重新打开；沿用本次会话已有的密码
+            [me openArchive:reopen password:me.openPassword];
+        } else {
+            NSString *msg = [NSString stringWithFormat:@"写回失败：%@",
+                             error.localizedDescription];
+            [me showStatus:msg];
+            [me appendLog:[msg stringByAppendingString:@"\n"]];
+            // 失败（如密码已被改）就停掉会话：每个节拍反复撞同一个错没有意义
+            [me stopEditSession:s];
+        }
+    }];
+}
+
+- (void)stopEditSession:(Z7EditSession *)s
+{
+    [s.timer invalidate];
+    s.timer = nil;
+    [self.editSessions removeObject:s];
+}
+
+- (void)stopAllEditSessions
+{
+    for (Z7EditSession *s in [self.editSessions copy]) [self stopEditSession:s];
 }
 
 #pragma mark 压缩
@@ -5880,6 +6219,8 @@ static NSString *UniqueArchivePath(NSString *dir, NSString *base, NSString *ext)
 {
     // 浮窗是独立的面板，不属于这个窗口，不显式收掉会留在屏幕上指向已关闭的归档。
     [self.vc.hoverPreview dismiss];
+    // 编辑会话的定时器持有控制器：不在这里显式停掉，窗口关了控制器也释放不了。
+    [self.vc stopAllEditSessions];
     if (self.onClose) self.onClose(self);
 }
 
@@ -6040,6 +6381,7 @@ static NSString *UniqueArchivePath(NSString *dir, NSString *base, NSString *ext)
     [bar addItem:arcItem];
     NSMenu *arcMenu = [[NSMenu alloc] initWithTitle:L(@"操作")];
     [arcMenu addItemWithTitle:L(@"删除所选") action:@selector(doDelete:) keyEquivalent:@""];
+    [arcMenu addItemWithTitle:L(@"改名…") action:@selector(doRenameEntry:) keyEquivalent:@""];
     // 预览刻意不给快捷键。原先写的是 keyEquivalent:@" "，但带 keyEquivalent 初始化
     // 得到的修饰掩码默认是 ⌘，于是这条实际成了 **⌘空格**——那是系统输入法/Spotlight
     // 的固定占用，按下去不会响，菜单上显示的还是一个错的提示。空格预览在列表里由
@@ -6049,6 +6391,7 @@ static NSString *UniqueArchivePath(NSString *dir, NSString *base, NSString *ext)
                                                  action:@selector(doPreview:)
                                           keyEquivalent:@""];
     previewItem.toolTip = L(@"在列表中选中条目后按空格键预览");
+    [arcMenu addItemWithTitle:L(@"编辑…") action:@selector(doEditExternally:) keyEquivalent:@""];
     [arcMenu addItem:[NSMenuItem separatorItem]];
     [arcMenu addItemWithTitle:L(@"停止当前任务") action:@selector(doCancel:) keyEquivalent:@"."];
     arcItem.submenu = arcMenu;

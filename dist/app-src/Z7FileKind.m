@@ -123,6 +123,61 @@ BOOL Z7FileKindIsArchiveName(NSString *_Nullable name)
     return [Z7ArchiveExtensions() containsObject:ext];
 }
 
+BOOL Z7FileKindIsSplitVolumeName(NSString *_Nullable name)
+{
+    if (name.length == 0) return NO;
+    NSString *base = name.lastPathComponent.length ? name.lastPathComponent : name;
+    NSString *ext = base.pathExtension.lowercaseString;
+
+    // .partN.rar（多卷 RAR 的第一卷是 part1，单卷就是普通 .rar）
+    {
+        static NSRegularExpression *re;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            re = [NSRegularExpression regularExpressionWithPattern:@"\\.part\\d+\\.rar$"
+                                                           options:NSRegularExpressionCaseInsensitive
+                                                             error:NULL];
+        });
+        if ([re firstMatchInString:base options:0 range:NSMakeRange(0, base.length)])
+            return YES;
+    }
+
+    // .zNN / .rNN（WinRAR 分卷的后续段；.z01 是第一段的前置段）
+    if ([ext hasPrefix:@"z"] || [ext hasPrefix:@"r"]) {
+        NSString *digits = [ext substringFromIndex:1];
+        if (digits.length == 2 &&
+            [digits rangeOfCharacterFromSet:[[NSCharacterSet decimalDigitCharacterSet] invertedSet]]
+                .location == NSNotFound) {
+            return YES;
+        }
+    }
+
+    // .001 ~ .999（7z / zip 分卷的最后一段是序号）
+    if (ext.length == 3 &&
+        [ext rangeOfCharacterFromSet:[[NSCharacterSet decimalDigitCharacterSet] invertedSet]]
+            .location == NSNotFound) {
+        return YES;
+    }
+    return NO;
+}
+
+BOOL Z7FileKindSupportsWriteback(NSString *_Nullable name)
+{
+    if (name.length == 0) return NO;
+    NSString *base = name.lastPathComponent.length ? name.lastPathComponent : name;
+    if (Z7FileKindIsSplitVolumeName(base)) return NO;
+    NSString *ext = base.pathExtension.lowercaseString;
+    // 条目语义 + 就地更新能力，二者缺一不可（理由见头文件注释）。
+    // 组合扩展名（tgz / txz / tzst / tbz2 …）的外层是单流压缩，同样拒绝：
+    // pathExtension 取最后一段，gz/xz/zst/bz2 不在支持表里，天然命中 NO。
+    static NSSet<NSString *> *s;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        s = Z7SetOf(@[@"7z", @"zip", @"tar", @"wim"]);
+    });
+    return [s containsObject:ext];
+}
+
 static NSSet<NSString *> *Z7AudioExtensions(void)
 {
     static NSSet<NSString *> *s;

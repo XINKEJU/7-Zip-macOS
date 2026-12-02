@@ -585,6 +585,43 @@ z7::CompressionOptions OptionsToCxx(Z7CompressionOptions *o) {
     return ok;
 }
 
+/// 归档内改名（文件或目录，目录改名时后代随前缀替换）。
+/// 走 update 协议的「仅换属性」槽位：条目数据原样复制，固实包不重压。
+/// 注意：成功后本对象即失效（原文件已被替换），必须重新 openPath:。
+- (BOOL)renameItem:(NSString *)oldPath toPath:(NSString *)newPath
+           options:(Z7CompressionOptions *)options
+          callback:(nullable id<Z7Callback>)callback
+             error:(NSError **)error {
+    if (!_archive) {
+        if (error) *error = MakeError("归档未打开");
+        return NO;
+    }
+    if (oldPath.length == 0 || newPath.length == 0) {
+        if (error) *error = MakeError("路径为空");
+        return NO;
+    }
+    _cbBridge->delegate = callback;
+    z7::CompressionOptions c = OptionsToCxx(options);
+    std::string err;
+    const bool ok = _archive->renameItems(StdStringFromUtf8(oldPath),
+                                          StdStringFromUtf8(newPath),
+                                          c, _cbBridge, err);
+
+    // CompressionOptions / 回调里的密码副本清零（§8.2）
+    if (!c.password.empty()) {
+        volatile char *p = const_cast<volatile char *>(c.password.data());
+        for (size_t i = 0; i < c.password.size(); i++) p[i] = 0;
+        c.password.clear();
+    }
+
+    if (ok) {
+        _archive->cancel();
+        self.itemCount = 0;
+    }
+    if (!ok && error) *error = MakeError(err);
+    return ok;
+}
+
 - (BOOL)removePaths:(NSArray<NSString *> *)arcPaths
             options:(Z7CompressionOptions *)options
            callback:(nullable id<Z7Callback>)callback

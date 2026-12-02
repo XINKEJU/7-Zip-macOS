@@ -69,6 +69,7 @@ static void usage() {
       "  engine_test create <format> <dest> <input>... [选项]\n"
       "  engine_test add <archive> <input>... [--replace on|off] [选项]\n"
       "  engine_test remove <archive> <arcPath>... [选项]\n"
+      "  engine_test rename <archive> <oldArcPath> <newArcPath>\n"
       "\n"
       "全局选项（任意子命令可用，位置不限）：\n"
       "  --password P       打开/创建/重新压缩共用的密码\n"
@@ -532,6 +533,40 @@ static int CmdRemove(int argc, char **argv) {
   return 0;
 }
 
+// 改名模式：归档内改名（文件或目录）。走 update 协议「仅换属性」槽位，
+//   固实数据原样复制。密码由全局 --password 提供。
+//   engine_test rename <archive> <oldArcPath> <newArcPath>
+static int CmdRename(int argc, char **argv) {
+  if (argc < 5) {
+    usage();
+    return 1;
+  }
+  const std::string archivePath = argv[2];
+  const std::string oldPath = argv[3];
+  const std::string newPath = argv[4];
+  CompressionOptions opt;
+  for (int i = 5; i < argc; i++) {
+    if (strcmp(argv[i], "--verbose") == 0) g_verbose = true;
+  }
+  opt.password = g_openPassword;
+
+  ConsoleCallback cb;
+  std::string err;
+  Archive *a = Archive::Open(archivePath, &cb, err);
+  if (!a) {
+    fprintf(stderr, "打开失败: %s\n", err.c_str());
+    return 1;
+  }
+  const bool ok = a->renameItems(oldPath, newPath, opt, &cb, err);
+  delete a;
+  if (!ok) {
+    fprintf(stderr, "改名失败: %s\n", err.c_str());
+    return 1;
+  }
+  printf("OK\n");
+  return 0;
+}
+
 static int CmdFormats() {
   std::vector<FormatInfo> formats;
   if (!listFormats(formats)) {
@@ -604,6 +639,7 @@ int main(int argc, char **argv) {
   if (cmd == "create") return CmdCreate(argc, argv);
   if (cmd == "add") return CmdAdd(argc, argv);
   if (cmd == "remove") return CmdRemove(argc, argv);
+  if (cmd == "rename") return CmdRename(argc, argv);
 
   usage();
   return 1;

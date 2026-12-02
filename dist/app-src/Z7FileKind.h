@@ -33,6 +33,20 @@ FOUNDATION_EXPORT Z7FileKind Z7FileKindForName(NSString *_Nullable name);
 /// 名字是否为引擎可读的归档扩展名（嵌套包进入的判定用）。
 FOUNDATION_EXPORT BOOL Z7FileKindIsArchiveName(NSString *_Nullable name);
 
+/// 名字是否为分卷压缩包的一段（.7z.001 / .zip.001 / .part1.rar / .z01 / .r00 …）。
+/// 分卷的任何一段都不能在包内改写——写回必须整卷重组，半套实现比不做更危险。
+FOUNDATION_EXPORT BOOL Z7FileKindIsSplitVolumeName(NSString *_Nullable name);
+
+/// 该归档扩展名是否支持「包内改写」（改名 / 删除 / 替换内容）。
+/// 改写要求容器同时具备「条目语义」与「就地更新能力」：
+///   * 7z / zip / tar / wim —— 支持引擎走 update 协议，允许；
+///   * gzip / xz / zstd / lz4 / brotli / lzip / snappy 等单流压缩 —— 只有
+///     一股数据流，没有可寻址的条目，拒绝；
+///   * iso / dmg —— 引擎能「创建」镜像（自研写入器），但没有 IOutArchive，
+///     无法就地更新，拒绝；
+///   * rar —— 只读处理器，拒绝。
+FOUNDATION_EXPORT BOOL Z7FileKindSupportsWriteback(NSString *_Nullable name);
+
 /// 按扩展名判定类型。name 为末段名称（可含路径，取最后一段）。
 /// 大小写不敏感；无扩展名一律 Z7FileKindOther。
 FOUNDATION_EXPORT Z7FileKind Z7FileKindForName(NSString *_Nullable name);

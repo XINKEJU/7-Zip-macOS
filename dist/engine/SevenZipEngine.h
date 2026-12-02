@@ -253,6 +253,17 @@ public:
   bool removeItems(const std::vector<std::string> &utf8ArcPaths,
                    const CompressionOptions &options, Callback *cb, std::string &error);
 
+  // 归档内改名（文件或目录）。目录改名时其后代条目一并随前缀替换。
+  //
+  // 实现说明：走 update 协议的「仅换属性」槽位（newData=false / newProps=true）：
+  //   * 条目数据原样取自旧归档（固实包不重压、加密数据不解密再加密）；
+  //   * 属性（时间 / 属性位 / 符号链接）由回调从旧条目代理，仅路径换成新值。
+  // 写入先落 "<归档>.rename.tmp"，成功后原子替换原文件。
+  // 容器格式与 -mhe（文件名加密）沿用原归档。目录改名时其下所有后代一并改名。
+  // 调用成功后本对象即失效（原文件已被替换），必须重新 Open。
+  bool renameItems(const std::string &utf8OldArcPath, const std::string &utf8NewArcPath,
+                   const CompressionOptions &options, Callback *cb, std::string &error);
+
   struct Impl;
 
 private:

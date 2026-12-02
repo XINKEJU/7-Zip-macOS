@@ -1538,3 +1538,31 @@ Directory Data` 这类内部目录都给）。应用的 `CFBundleDocumentTypes` 
 拖拽才崩。协议三件套（`writableTypesForPasteboard:` /
 `writingOptionsForType:pasteboard:` / `pasteboardPropertyListForType:`）
 缺一不可；选项给 0（立即给数据），文件就在受管存储里，不需要 promise。
+
+### 坑点 49：update 协议的「仅换属性」槽位——归档内改名的正路与体积断言的陷阱
+
+改名不能走「解压保留项 → 重建」（那是删除的路径，整包重压、加密数据要
+解出来再压回去）。正路是 update 协议的 `newData=false / newProps=true`
+槽位：条目数据原样复制（固实包不重压），属性由回调从旧归档条目代理读取，
+只把 `kpidPath` 换成新值。7z / zip / tar / wim 四种容器实测都接受这一
+组合；iso/dmg 没有 IOutArchive，rar 只读，一律在应用层先拒绝。
+
+验证「数据没重压」时**不要断言归档体积不变**：改名会改文件名字符串，
+头部字节数随之变化（`d1/a.txt`→`d1/aa.txt` 恰好差 1 字节）。正确断言是
+「未改名条目的 CRC 不变 + 体积差 ≤ 文件名长度差」。
+
+### 坑点 50：`addItems` 的归档内路径只取输入的**末段**
+
+包内编辑回写要替换 `docs/readme.txt`，若把暂存文件
+`<tmp>/…/readme.txt` 直接喂给 addItems，得到的条目是根级 `readme.txt`
+而不是原路径——replaceExisting 按完整路径匹配，结果命中不了，凭空多出
+一个根级条目。正确做法：暂存位**复刻条目的父目录结构**（`stage/docs/
+readme.txt`），回写输入给父目录 `stage/docs`，CollectItems 会带着相对
+结构递归收集，`docs/readme.txt` 才能对上号。
+
+### 坑点 51：`localizedStandardCompare` 把中文排在 ASCII 前面
+
+UI 自动化「选第一个文件条目」这类模糊目标会打中中文条目：本地化排序里
+「图片.bin」排在 `readme.txt` 之前，钩子执行的改名看起来「坏了」，实际
+是打中了另一行——归档里的结果是合法的，只是目标错了。测试钩子的目标
+一律用**归档内路径精确指定**（`旧路径|新路径`），不要用序数或「第一个」。

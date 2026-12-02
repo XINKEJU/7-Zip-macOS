@@ -14,8 +14,10 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// 菜单项的动作名。集中在此，测试与构建期检查引用同一份，避免两边各写一套。
 extern NSString * const Z7ListSelPreview;
+extern NSString * const Z7ListSelEditExternally;
 extern NSString * const Z7ListSelExtractSelected;
 extern NSString * const Z7ListSelCopyPath;
+extern NSString * const Z7ListSelRenameEntry;
 extern NSString * const Z7ListSelDelete;
 extern NSString * const Z7ListSelAddFiles;
 extern NSString * const Z7ListSelTestArchive;

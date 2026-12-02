@@ -708,7 +708,7 @@ int main(int argc, const char *argv[]) {
             NSMenu *blankMenu = Z7BuildListContextMenu(NO,  target);
 
             ok([MenuTitleSignature(rowMenu) isEqualToString:
-                @"预览 | 解压所选… | 拷贝路径 | --- | 删除所选 | --- | 全选"],
+                @"预览 | 编辑… | 解压所选… | 拷贝路径 | --- | 改名… | 删除所选 | --- | 全选"],
                [NSString stringWithFormat:@"行上右键：条目级动作，破坏性项单独一段放最后（实际：%@）",
                 MenuTitleSignature(rowMenu)]);
 
@@ -720,8 +720,9 @@ int main(int argc, const char *argv[]) {
             // 动作名钉死。菜单动作是字符串写的（本文件不 #import main.m），
             // 拼错既不会编译失败也不会运行期报错，只表现为「点那一项没反应」。
             ok([MenuActionSignature(rowMenu) isEqualToString:
-                [@[Z7ListSelPreview, Z7ListSelExtractSelected, Z7ListSelCopyPath, @"-",
-                   Z7ListSelDelete, @"-", Z7ListSelSelectAll] componentsJoinedByString:@" | "]],
+                [@[Z7ListSelPreview, Z7ListSelEditExternally, Z7ListSelExtractSelected,
+                   Z7ListSelCopyPath, @"-", Z7ListSelRenameEntry, Z7ListSelDelete,
+                   @"-", Z7ListSelSelectAll] componentsJoinedByString:@" | "]],
                [NSString stringWithFormat:@"行上右键的动作名与常量一致（实际：%@）",
                 MenuActionSignature(rowMenu)]);
 
@@ -909,6 +910,28 @@ int main(int argc, const char *argv[]) {
             Z7HoverPayload *ap = Z7HoverPayloadMakeMedia(@"song.mp3", @"3.1 MB",
                                         [NSURL fileURLWithPath:@"/tmp/song.mp3"]);
             ok(!ap.mediaIsVideo, @"音频 payload 高度形态与视频区分");
+
+            // 包内改写门禁：分卷识别 + 可改写格式白名单
+            ok(Z7FileKindIsSplitVolumeName(@"bk.7z.001") &&
+               Z7FileKindIsSplitVolumeName(@"BK.ZIP.012") &&
+               Z7FileKindIsSplitVolumeName(@"film.part1.rar") &&
+               Z7FileKindIsSplitVolumeName(@"set.z01") &&
+               Z7FileKindIsSplitVolumeName(@"set.r00"),
+               @"分卷各段形态全部识别（.001 / .part1.rar / .z01 / .r00）");
+            ok(!Z7FileKindIsSplitVolumeName(@"photo.jpg") &&
+               !Z7FileKindIsSplitVolumeName(@"v1.0.1.zip") &&
+               !Z7FileKindIsSplitVolumeName(@"movie.mkv") &&
+               !Z7FileKindIsSplitVolumeName(@"plain.rar") &&
+               !Z7FileKindIsSplitVolumeName(@"notes.001.txt"),
+               @"普通文件名里的数字与序号不误判为分卷");
+            ok(Z7FileKindSupportsWriteback(@"a.7z") && Z7FileKindSupportsWriteback(@"B/空格 .ZIP") &&
+               Z7FileKindSupportsWriteback(@"x/tar.pkg.tar") && Z7FileKindSupportsWriteback(@"w.wim"),
+               @"可改写格式：7z / zip / tar / wim");
+            ok(!Z7FileKindSupportsWriteback(@"docs.tar.gz") && !Z7FileKindSupportsWriteback(@"a.tgz") &&
+               !Z7FileKindSupportsWriteback(@"iso.iso") && !Z7FileKindSupportsWriteback(@"install.dmg") &&
+               !Z7FileKindSupportsWriteback(@"disk.rar") && !Z7FileKindSupportsWriteback(@"stream.xz") &&
+               !Z7FileKindSupportsWriteback(@"bk.7z.001"),
+               @"单流压缩 / 镜像 / rar / 分卷一律拒绝改写");
 
             // 判定只看名字：这里用位图表示冒充 .png，验的是「图片字节 -> 图片载荷」
             NSBitmapImageRep *rep = [[NSBitmapImageRep alloc]

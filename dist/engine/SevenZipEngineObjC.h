@@ -203,6 +203,16 @@ typedef NS_ENUM(NSInteger, Z7ClashPolicy) {
            callback:(nullable id<Z7Callback>)callback
               error:(NSError **)error;
 
+/// 归档内改名（文件或目录；目录改名时其后代随前缀一并替换）。
+/// 走 update 协议的「仅换属性」槽位：条目数据原样复制——固实包不重压、
+/// 加密数据不解密再加密。options.password 用于文件名加密（-mhe）归档的
+/// 头部重加密与加密归档的写入授权。
+/// 注意：成功后本对象即失效（原文件已被替换），必须重新 openPath:。
+- (BOOL)renameItem:(NSString *)oldPath toPath:(NSString *)newPath
+           options:(Z7CompressionOptions *)options
+          callback:(nullable id<Z7Callback>)callback
+             error:(NSError **)error;
+
 /// 请求取消正在进行的操作。可从任意线程调用。
 - (void)requestCancel;
 
