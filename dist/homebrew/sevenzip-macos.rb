@@ -48,7 +48,7 @@ class SevenzipMacos < Formula
   # artefact filenames keep the upstream version (26.03) -- `version` below must
   # stay 26.03 because the formula's test block asserts that `7zz i` prints it.
   url "https://github.com/XINKEJU/7-Zip-macOS/releases/download/v26.03.2/7zip-macos-26.03-macos-arm64.tar.gz"
-  sha256 "0d53daf25b96a04364b4d538e5955bd359d3ec9741e3f278e2f8bac28aeb3341"
+  sha256 "7468ed0fce4270a7b3ca3242743be9989359e2409d974c54c9885626e55471b5"
   version "26.03"
   license "LGPL-2.1-or-later"
 

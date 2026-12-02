@@ -40,6 +40,13 @@ NSColor *Z7RowHover(void);
 NSColor *Z7RowSelection(void);
 /// 1px 分隔线（深色下不能直接用 labelColor 压透明度，会发灰）。
 NSColor *Z7LineColor(void);
+/// 「浮起来的白卡片」底色：Mini 底部三枚圆钮、胶囊条、工具条选中段都用它。
+///
+/// 不要用 `windowBackgroundColor` 代替：Mini 是毛玻璃面板，窗口底色在它上面
+/// 解析出来就是面板自身的灰，画上去等于没画——按钮会变成三个悬空的符号，
+/// 用户看不出能不能按（实测像素：面板 #E1E1E1，圆片也是 #E1E1E1）。
+/// 也不能用 `whiteColor`：深色模式下整块刺眼。所以给一张明暗两套的卡片色。
+NSColor *Z7CardFill(void);
 
 #pragma mark - 符号
 

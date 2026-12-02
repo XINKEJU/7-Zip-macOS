@@ -1120,6 +1120,54 @@ dispatch_after(..., 0.2, ^{
 顺带把 `dispatch_async` 换成 `dispatch_after(0.2s)`：`application:openURLs:` 在部分
 启动路径上晚于 `didFinishLaunching` 到达，一个 runloop 的顺延并不够。
 
+### 坑点 44：毛玻璃面板里的视图是 vibrant 外观，纯白会被改写成面板底色
+
+Mini 浮层是 `NSVisualEffectView`（`material = Popover`，`blendingMode = BehindWindow`）。
+它里面的子视图 `effectiveAppearance` 是 `NSAppearanceNameVibrantLight`（深色下
+`VibrantDark`），不是 `Aqua`。这一点在**把动态色解析成 CGColor** 时会咬人：
+
+```objc
+// 同一个表达式，两种结果
+in_init:        self.layer.backgroundColor = Z7CardFill().CGColor;  // 纯白 #FFFFFF
+in_drawRect:    self.layer.backgroundColor = Z7CardFill().CGColor;  // #E1E1E1 = 面板底色
+```
+
+于是底部三枚圆钮「画了，但看不出来」——它和面板同色。**肉眼只会觉得好像没画，
+只有取色才能确认**。用临时色验证过：把 fill 换成 `redColor`，截图取到的是
+`#D2D2D2`；换成 `greenColor`，取到 `#5ED832`。颜色被 vibrancy 调色板改写，
+不是没画。
+
+两条一起用才有效：
+
+1. 圆片写 `layer.backgroundColor`（而不是 `drawRect` 里 `[color setFill]`）——
+   layer 走合成器，不经过外观调色；
+2. 但 layer 上的 `CGColor` 仍是**解析后**的值，所以还要把视图外观钉回普通外观：
+
+```objc
+static void Z7PinPlainAppearance(NSView *view)
+{
+    NSAppearanceName best = [view.effectiveAppearance bestMatchFromAppearancesWithNames:
+                             @[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]];
+    if (![view.appearance.name isEqualToString:best]) {
+        view.appearance = [NSAppearance appearanceNamed:best];
+    }
+}
+```
+
+钉的是**明 / 暗**，不是亮暗风格：深色模式照旧跟随系统，只是不再被 vibrancy
+改写颜色。改完会再触发一次 `viewDidChangeEffectiveAppearance:`，第二次条件
+已成立，不会递归。
+
+同一个道理适用于任何「存到 layer 上的动态色」：外观切换时 `layer` 里的
+`CGColor` 不会自己更新，必须在 `viewDidChangeEffectiveAppearance:` 里重设。
+
+验证方式（不靠眼睛）：
+
+```bash
+screencapture -x -o -l <windowID> /tmp/mini.png   # windowID 由 CGWindowListCopyWindowInfo 取
+# 然后逐像素取色：圆片中心应为 #FFFFFF，而不是与面板同值
+```
+
 ## 二·补：内嵌引擎库的构建顺序
 
 应用依赖三个产物，顺序固定：

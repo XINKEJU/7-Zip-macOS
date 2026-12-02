@@ -1,6 +1,10 @@
 // Z7Theme.m — 视觉基调与通用组件（说明见 Z7Theme.h）
 
 #import "Z7Theme.h"
+// CATransaction：圆形按钮要在 layer 上改底色且不要隐式动画（原因见
+// Z7CircleButton -syncDiscLayer）。QuartzCore 不随 AppKit 一起进编译单元，
+// 缺这个 import 报的是「must be imported from module ... before it is required」。
+#import <QuartzCore/QuartzCore.h>
 
 // 尺寸对齐 ArcZip Mini 的实测值（截图像素，Retina 2x 折算后）：
 //   头部 96（图标 50×56，上留 22）；工具条 52；行 44；底部 64。
@@ -105,6 +109,20 @@ NSColor *Z7LineColor(void)
     return c;
 }
 
+NSColor *Z7CardFill(void)
+{
+    static NSColor *c;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        // 浅色：纯白。毛玻璃面板的底色是 #E1E1E1 上下，白圆片才「浮」得出来。
+        // 深色：抬高一层的灰，不用白色——深色界面里的纯白圆片像三盏灯。
+        c = Z7Dynamic(@"Z7CardFill",
+                      [NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:1.0],
+                      [NSColor colorWithSRGBRed:0.220 green:0.220 blue:0.235 alpha:1.0]);
+    });
+    return c;
+}
+
 #pragma mark - 符号
 
 NSImage *Z7Symbol(NSString *name, CGFloat pointSize, NSFontWeight weight)
@@ -120,6 +138,26 @@ NSImage *Z7Symbol(NSString *name, CGFloat pointSize, NSFontWeight weight)
 }
 
 #pragma mark - 小工具
+
+/// 把视图的外观钉成 Aqua / DarkAqua 二选一。
+///
+/// 为什么要这么干：Mini 是毛玻璃（NSVisualEffectView）面板，里面的视图处于
+/// VibrantLight / VibrantDark 外观。在这种外观下，**把动态色解析成 CGColor**
+/// 会走 vibrancy 调色板——纯白变成 #E1E1E1、纯绿变成 #5ED832，肉眼看到的是
+/// 「白色圆钮和面板同色，等于没画」。钉成普通外观后，白色就是白色。
+///
+/// 钉的是「明 / 暗」，不是「亮暗风格」：深色模式照旧跟随系统，只是不再被
+/// vibrancy 改写颜色。只在确实需要时改（改完会再触发一次外观回调，第二次
+/// 条件已成立，不会递归）。
+static void Z7PinPlainAppearance(NSView *view)
+{
+    if (!view) return;
+    NSAppearanceName best = [view.effectiveAppearance bestMatchFromAppearancesWithNames:
+                             @[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]];
+    if (![view.appearance.name isEqualToString:best]) {
+        view.appearance = [NSAppearance appearanceNamed:best];
+    }
+}
 
 NSString *Z7FormatBytes(unsigned long long bytes)
 {
@@ -365,42 +403,93 @@ static NSImage *Z7KeyCapImage(NSString *text, BOOL onTint)
 
 - (BOOL)isOpaque { return NO; }
 
-- (void)drawRect:(NSRect)dirtyRect
+- (void)syncDiscLayer
 {
-    // 白色圆片 + 细边：ArcZip 底部那三个钮是「浮在毛玻璃上的圆按钮」，
-    // 只画图标会让它们看起来像三个悬空的符号，按不按得动都不确定。
-    // 颜色用 windowBackgroundColor 而不是 whiteColor——深色模式下白圆片会刺眼。
-    const CGFloat r = MIN(NSWidth(self.bounds), NSHeight(self.bounds)) / 2.0;
-    NSBezierPath *circle = [NSBezierPath bezierPathWithRoundedRect:self.bounds
-                                                          xRadius:r yRadius:r];
+    // 白色圆片：ArcZip 底部那三个钮是「浮在毛玻璃上的圆按钮」，只画图标会让
+    // 它们看起来像三个悬空的符号，按不按得动都不确定。
+    //
+    // 两个坑都实测过，缺一不可：
+    //
+    // 1) **圆片的颜色必须落在 layer 上，不能只在 drawRect 里填。**
+    //    Mini 是毛玻璃面板，视图处在 vibrant 外观里，drawRect 里 `[color setFill]`
+    //    填出来的颜色会被这层外观的调色板改写：把 fill 临时换成 redColor，
+    //    截图上量到的是 #D2D2D2 的灰；换回白色则直接变成 #E1E1E1——与面板
+    //    底色一模一样，三个圆钮就此消失。肉眼只会觉得「好像没画」。
+    //
+    // 2) **但只改 layer 还不够：动态色的 CGColor 仍会按当前外观解析。**
+    //    同一句 `Z7CardFill().CGColor`，在 init 里（还没进窗口、外观是 Aqua）
+    //    得到纯白，在 drawRect 里（外观是 VibrantLight）却得到 #E1E1E1。
+    //    所以这里把按钮的外观钉成 Aqua / DarkAqua 二选一，退出 vibrant 语境，
+    //    让白色就是白色。钉的是「明暗」，不是「亮暗风格」——深色模式照旧跟随。
+    //
+    // 现象层面的验证：截图取色，钉之前圆钮中心是 #E1E1E1（=面板），
+    // 钉之后是 #FFFFFF。中间试过先用 greenColor 确认绘制路径本身是通的。
+    const BOOL wants = self.showsDisc || self.on || _hover;
 
-    if (self.showsDisc || self.on || _hover) {
-        NSColor *fill = nil;
-        if (self.on) {
-            fill = [Z7Accent() colorWithAlphaComponent:0.16];
-        } else if (_hover && !self.showsDisc) {
-            fill = Z7RowHover();
-        } else {
-            fill = [NSColor windowBackgroundColor];
-        }
-        [fill setFill];
-        [circle fill];
+    Z7PinPlainAppearance(self);
 
-        if (!self.on) {
-            NSColor *edge = [NSColor labelColor];
-            [[edge colorWithAlphaComponent:0.10] setStroke];
-            circle.lineWidth = 0.5;
-            [circle stroke];
-        }
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    self.layer.cornerRadius = NSHeight(self.bounds) / 2.0;
+
+    if (!wants) {
+        self.layer.backgroundColor = NULL;
+        self.layer.borderWidth = 0.0;
+        [CATransaction commit];
+        return;
     }
 
+    NSColor *fill = nil;
+    if (self.on) {
+        fill = [Z7Accent() colorWithAlphaComponent:0.16];
+    } else if (self.showsDisc) {
+        fill = Z7CardFill();
+        if (_hover) {
+            fill = [fill blendedColorWithFraction:0.06 ofColor:[NSColor labelColor]];
+        }
+    } else {
+        fill = Z7RowHover();
+    }
+    self.layer.backgroundColor = fill.CGColor;
+
+    if (self.on) {
+        self.layer.borderWidth = 0.0;
+    } else {
+        self.layer.borderWidth = 0.5;
+        self.layer.borderColor = [[NSColor labelColor] colorWithAlphaComponent:0.10].CGColor;
+    }
+    [CATransaction commit];
+}
+
+- (void)drawRect:(NSRect)dirtyRect
+{
+    [self syncDiscLayer];
     [super drawRect:dirtyRect];
+}
+
+- (void)layout
+{
+    [super layout];
+    [self syncDiscLayer];
+}
+
+- (void)setShowsDisc:(BOOL)showsDisc
+{
+    _showsDisc = showsDisc;
+    [self syncDiscLayer];
+}
+
+- (void)viewDidChangeEffectiveAppearance
+{
+    [super viewDidChangeEffectiveAppearance];
+    [self syncDiscLayer];
 }
 
 - (void)setOn:(BOOL)on
 {
     _on = on;
     self.contentTintColor = on ? Z7Accent() : [NSColor secondaryLabelColor];
+    [self syncDiscLayer];
     [self setNeedsDisplay:YES];
 }
 
@@ -430,7 +519,9 @@ static NSImage *Z7KeyCapImage(NSString *text, BOOL onTint)
     if ((self = [super initWithFrame:frame])) {
         self.wantsLayer = YES;
         self.layer.cornerRadius = 17.0;
-        self.layer.backgroundColor = [NSColor.windowBackgroundColor colorWithAlphaComponent:0.86].CGColor;
+        // 先钉外观再取色：胶囊条与圆片是同一种白，取色语境必须一致。
+        Z7PinPlainAppearance(self);
+        self.layer.backgroundColor = Z7CardFill().CGColor;
         self.layer.borderWidth = 0.5;
         self.layer.borderColor = Z7LineColor().CGColor;
         self.layer.shadowColor = [NSColor blackColor].CGColor;
@@ -458,6 +549,16 @@ static NSImage *Z7KeyCapImage(NSString *text, BOOL onTint)
 }
 
 - (BOOL)isFlipped { return YES; }
+
+- (void)viewDidChangeEffectiveAppearance
+{
+    [super viewDidChangeEffectiveAppearance];
+    // layer 上存的是**解析后**的 CGColor，动态色不会自己跟着外观变。
+    // 不在这里重设，切到深色后胶囊条还是一片白 —— 而且是那种很刺眼的白。
+    Z7PinPlainAppearance(self);
+    self.layer.backgroundColor = Z7CardFill().CGColor;
+    self.layer.borderColor = Z7LineColor().CGColor;
+}
 
 - (void)layout
 {
@@ -722,6 +823,7 @@ static NSImage *Z7KeyCapImage(NSString *text, BOOL onTint)
     if ((self = [super initWithFrame:frame])) {
         self.wantsLayer = YES;
         self.layer.cornerRadius = 9.0;
+        Z7PinPlainAppearance(self);
         self.layer.backgroundColor = Z7ChromeTint().CGColor;
         _segViews = [NSMutableArray array];
         _icons = [NSMutableArray array];
@@ -732,6 +834,16 @@ static NSImage *Z7KeyCapImage(NSString *text, BOOL onTint)
 }
 
 - (BOOL)isFlipped { return YES; }
+
+- (void)viewDidChangeEffectiveAppearance
+{
+    [super viewDidChangeEffectiveAppearance];
+    // 槽底与两段的底色都存在 layer 上（已解析成 CGColor），外观切换时必须重设，
+    // 否则深色模式下会留下一块浅色槽。
+    Z7PinPlainAppearance(self);
+    self.layer.backgroundColor = Z7ChromeTint().CGColor;
+    [self refreshAppearance];
+}
 
 - (void)setSymbolNames:(NSArray<NSString *> *)names
 {
@@ -776,8 +888,9 @@ static NSImage *Z7KeyCapImage(NSString *text, BOOL onTint)
             seg.layer.backgroundColor = accent.CGColor;
             seg.layer.borderWidth = 0.0;
         } else {
-            NSColor *base = [NSColor windowBackgroundColor];
-            seg.layer.backgroundColor = [base colorWithAlphaComponent:0.85].CGColor;
+            // 未选中段是**白底**，不是「窗口底色压一点透明度」：后者在毛玻璃
+            // 面板上解析出来还是灰的，两段就成了一紫一灰而不是一紫一白。
+            seg.layer.backgroundColor = Z7CardFill().CGColor;
             seg.layer.borderWidth = 0.5;
             NSColor *edge = [NSColor labelColor];
             seg.layer.borderColor = [edge colorWithAlphaComponent:0.06].CGColor;
