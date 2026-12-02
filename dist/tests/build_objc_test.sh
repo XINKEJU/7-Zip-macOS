@@ -49,6 +49,7 @@ build_arch() {
                     "$DIST/app-src/Z7Temp.m" \
                     "$DIST/app-src/Z7MiniWindow.m" \
                     "$DIST/app-src/Z7IconItem.m" \
+                    "$DIST/app-src/Z7WelcomeWindow.m" \
           "$LIB/lib7zbridgeobjc.a" "$LIB/lib7zbridge.a" \
           $EXT_CODEC_LIBS \
           -L"$LIB" -l7z -lc++ \

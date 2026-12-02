@@ -66,6 +66,7 @@ clang -fobjc-arc -fmodules -Wall -O2 \
                             "$HERE/Z7HoverPreview.m" "$HERE/Z7Flow.m" \
                             "$HERE/Z7PurposePresets.m" \
                             "$HERE/Z7Theme.m" "$HERE/Z7MiniWindow.m" "$HERE/Z7IconItem.m" \
+      "$HERE/Z7WelcomeWindow.m" \
                             "$HERE/Z7Keychain.m" "$HERE/Z7Install.m" "$HERE/Z7Temp.m" \
       "$LIB/lib7zbridgeobjc.a" "$LIB/lib7zbridge.a" \
       $EXT_CODEC_LIBS \

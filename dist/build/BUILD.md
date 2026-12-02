@@ -1168,6 +1168,29 @@ screencapture -x -o -l <windowID> /tmp/mini.png   # windowID 由 CGWindowListCop
 # 然后逐像素取色：圆片中心应为 #FFFFFF，而不是与面板同值
 ```
 
+### 坑点 45：首页渐变——`drawFromCenter:radius:toCenter:radius:` 同圆心双半径不可用；`colorWithDynamicProvider:` 不是 NSColor 的方法
+
+首页（欢迎窗口）要画「左上粉、右中紫」的柔和渐变。第一版用径向渐变：
+
+```objc
+[gradient drawFromCenter:c radius:w*0.10 toCenter:c radius:w*0.90 options:0];
+```
+
+结果屏幕上出现**两个白圆**：渐变的实色中心反而是透明的，颜色跑到了外圈——
+与直觉完全相反（文档没提这个边界行为，实测就是这样）。改用语义直白的
+线性渐变叠加：一层 45° 从左上角的粉淡出到 55%，一层 180° 从右边缘的紫淡出到
+60%，`initWithColorsAndLocations:` 多给一个实色停靠点（0.15/0.12）保证角落
+浓度。视图 isFlipped 时角度按翻转坐标系理解：45° = 从左上指向右下。
+
+顺带两个编译期就拦下的坑：
+
+* **`+[NSColor colorWithDynamicProvider:]` 不存在**。SDK 里可用的类方法是
+  `+[NSColor colorWithName:dynamicProvider:]`（Z7Theme.m 的 `Z7Dynamic` 一直
+  用的就是它）；直接写前者报 "no known class method"。
+* **readonly 属性在类外赋值**：类扩展（`.m` 里的匿名 category）里把属性重声明
+  为 readwrite 才能赋值；只 `@synthesize` 不重声明照样报
+  "assignment to readonly property"。
+
 ## 二·补：内嵌引擎库的构建顺序
 
 应用依赖三个产物，顺序固定：

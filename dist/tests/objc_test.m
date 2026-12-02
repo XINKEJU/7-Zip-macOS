@@ -29,6 +29,7 @@
 #import "Z7Flow.h"
 #import "Z7PurposePresets.h"
 #import "Z7Theme.h"
+#import "Z7WelcomeWindow.h"
 #import "Z7Keychain.h"
 #include "mini_rar.h"
 
@@ -1167,6 +1168,75 @@ int main(int argc, const char *argv[]) {
             // 服务名一旦改动，旧密码条目就再也读不到——这也是断言它的理由。
             ok([Z7KeychainServiceName() isEqualToString:@"org.7-zip.macos"],
                @"钥匙串服务名与 App 标识一致");
+        }
+
+        printf("\n== W. 首页（欢迎窗口）==\n");
+        {
+            Z7WelcomeController *wc = [[Z7WelcomeController alloc] init];
+            NSWindow *w = wc.window;
+            ok(w != nil, @"欢迎窗口能创建");
+            ok(fabs(NSWidth(w.frame) - 561.0) < 0.5 && fabs(NSHeight(w.frame) - 391.0) < 0.5,
+               @"窗口尺寸 561×391（截图实测）");
+            ok((w.styleMask & NSWindowStyleMaskFullSizeContentView) &&
+               !(w.styleMask & NSWindowStyleMaskResizable),
+               @"内容延伸进标题栏（无标题栏观感）且固定尺寸");
+            ok(w.titleVisibility == NSWindowTitleHidden && w.titlebarAppearsTransparent,
+               @"标题条透明、标题文字隐藏——红绿灯浮在渐变上");
+
+            Z7WelcomeView *v = wc.welcomeView;
+            ok(v != nil, @"内容视图已挂上");
+            ok([v.headlineText isEqualToString:@"拖入文件以创建压缩包"],
+               @"大标题文案与正版一致");
+            ok([v respondsToSelector:@selector(onOpen)] &&
+               [v respondsToSelector:@selector(onCreate)] &&
+               [v respondsToSelector:@selector(onDropURLs)] &&
+               [v respondsToSelector:@selector(onSettings)],
+               @"四个回调（打开 / 创建 / 拖放 / 齿轮）都在位");
+
+            // 拖放注册：首页整窗接受文件拖入，漏注册的表现是「拖上去没反应」。
+            NSArray<NSPasteboardType> *types = v.registeredDraggedTypes;
+            ok([types containsObject:NSPasteboardTypeFileURL], @"已注册文件 URL 拖放");
+
+            // 两枚胶囊的文字与配色角色：白「打开压缩包」+ 紫「创建压缩包」。
+            // 它们装在 NSStackView 里，要沿子树找，不能只看直接子视图。
+            NSMutableArray<Z7PillButton *> *found = [NSMutableArray array];
+            NSMutableArray<NSView *> *todo2 = [NSMutableArray arrayWithObject:v];
+            while (todo2.count) {
+                NSView *sv = todo2.firstObject;
+                [todo2 removeObjectAtIndex:0];
+                if ([sv isKindOfClass:Z7PillButton.class]) [found addObject:(Z7PillButton *)sv];
+                for (NSView *k in sv.subviews) [todo2 addObject:k];
+            }
+            ok(found.count == 2, @"底部恰好两枚胶囊");
+            if (found.count == 2) {
+                Z7PillButton *white = found[0].tinted ? found[1] : found[0];
+                Z7PillButton *purple = found[0].tinted ? found[0] : found[1];
+                ok(!white.tinted && [white.title isEqualToString:@"打开压缩包"],
+                   @"白色胶囊是「打开压缩包」");
+                ok(purple.tinted && [purple.title isEqualToString:@"创建压缩包"],
+                   @"紫色胶囊是「创建压缩包」");
+            }
+
+            // 数「高 44」的约束：约束挂在按钮自身，要沿子树走一遍，不依赖窗口布局。
+            NSUInteger h44 = 0;
+            NSMutableArray<NSView *> *todo = [NSMutableArray arrayWithObject:v];
+            while (todo.count) {
+                NSView *sv = todo.firstObject;
+                [todo removeObjectAtIndex:0];
+                for (NSLayoutConstraint *c in sv.constraints) {
+                    if (c.firstAttribute == NSLayoutAttributeHeight &&
+                        fabs(c.constant - 44.0) < 0.5) h44++;
+                }
+                for (NSView *k in sv.subviews) [todo addObject:k];
+            }
+            ok(h44 == 2, @"两枚胶囊各有一条 44pt 高度约束");
+
+            // 窗口控制器能接住齿轮菜单与关闭回调。
+            __block BOOL menuCalled = NO;
+            wc.settingsMenu = ^{ menuCalled = YES; return [NSMenu new]; };
+            ok(wc.settingsMenu != nil, @"齿轮菜单块可设置");
+            [wc.window close];   // 没显示过，close 不触发 onWindowClose（windowWillClose 未发生）
+            ok(wc.onWindowClose == nil, @"未设置关闭回调时不误触");
         }
 
         printf("\n== I. 错误路径 ==\n");

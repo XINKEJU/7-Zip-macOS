@@ -49,6 +49,7 @@
 #import "Z7Keychain.h"
 #import "Z7Theme.h"
 #import "Z7MiniWindow.h"
+#import "Z7WelcomeWindow.h"
 #import "Z7Temp.h"
 #import "Z7IconItem.h"
 
@@ -5779,6 +5780,11 @@ static NSString *UniqueArchivePath(NSString *dir, NSString *base, NSString *ext)
 @property (nonatomic, copy) NSString *launchPath;
 /// 菜单栏状态图标。nil 表示当前不显示。
 @property (nonatomic, strong) NSStatusItem *statusItem;
+/// 首页（未打开任何归档时的窗口）。nil 表示尚未创建过。
+@property (nonatomic, strong) Z7WelcomeController *welcome;
+/// 应用正在退出。退出期间最后一个窗口关闭触发的「回首页」必须让路，
+/// 否则退出动画里会闪出一个新窗口。
+@property (nonatomic, assign) BOOL appTerminating;
 @end
 
 @implementation AppDelegate
@@ -6051,16 +6057,22 @@ static NSString *UniqueArchivePath(NSString *dir, NSString *base, NSString *ext)
                    dispatch_get_main_queue(), ^{
         if (self.launchPath.length) return;
         if (self.windowControllers.count == 0 && self.miniControllers.count == 0) {
-            [self newWindowAndShow:YES];
+            // 不是补一个空工作区，而是给首页——正版的空状态就是那个渐变欢迎窗，
+            // 工作区只有打开了归档才出现。
+            [self showWelcomeWindow];
         }
     });
     [NSApp activateIgnoringOtherApps:YES];
 }
 
-- (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)a { return YES; }
+// 返回 YES 时，关掉最后一个窗口 = 退出应用。但现在「最后一个窗口」关掉后
+// 应该回首页（正版行为：关掉归档窗口，首页还在），而不是整个应用消失。
+// 首页本身关闭时若没有其他窗口，则仍然退出——那是用户主动说再见。
+- (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)a { return NO; }
 
 - (void)applicationWillTerminate:(NSNotification *)n
 {
+    self.appTerminating = YES;
     [[Z7TempRegistry shared] cleanupAll];
 }
 
@@ -6082,7 +6094,10 @@ static NSString *UniqueArchivePath(NSString *dir, NSString *base, NSString *ext)
 {
     Z7WindowController *wc = [[Z7WindowController alloc] init];
     __weak AppDelegate *weakSelf = self;
-    wc.onClose = ^(Z7WindowController *w) { [weakSelf.windowControllers removeObject:w]; };
+    wc.onClose = ^(Z7WindowController *w) {
+        [weakSelf.windowControllers removeObject:w];
+        [weakSelf checkReopenWelcome];
+    };
     [self.windowControllers addObject:wc];
 
     // 与上一个窗口错开摆放，避免多个窗口完全重叠（macOS 新窗口的级联习惯）。
@@ -6094,6 +6109,137 @@ static NSString *UniqueArchivePath(NSString *dir, NSString *base, NSString *ext)
     }
     if (show) [wc showWindow:nil];
     return wc;
+}
+
+#pragma mark 首页（欢迎窗口）
+
+/// 首页控制器（懒创建）。所有回调在这里一次性接好。
+- (Z7WelcomeController *)welcome
+{
+    if (!_welcome) {
+        _welcome = [[Z7WelcomeController alloc] init];
+        __weak AppDelegate *weakSelf = self;
+        _welcome.onOpen = ^{ [weakSelf welcomeOpenArchive]; };
+        _welcome.onCreate = ^{ [weakSelf welcomeCreate]; };
+        _welcome.onDropURLs = ^(NSArray<NSURL *> *urls) { [weakSelf welcomeDropURLs:urls]; };
+        _welcome.settingsMenu = ^{ return [weakSelf welcomeGearMenu]; };
+        _welcome.onWindowClose = ^{
+            // 首页 + 工作区 + Mini 全都没了 = 用户真的在说再见。
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (weakSelf.appTerminating) return;
+                if (weakSelf.windowControllers.count == 0 &&
+                    weakSelf.miniControllers.count == 0 &&
+                    !weakSelf.welcome.window.isVisible) {
+                    [NSApp terminate:nil];
+                }
+            });
+        };
+    }
+    return _welcome;
+}
+
+- (void)showWelcomeWindow
+{
+    if (self.appTerminating) return;
+    Z7WelcomeController *wc = self.welcome;
+    [wc showWindow:nil];
+    [wc.window makeKeyAndOrderFront:nil];
+}
+
+/// 收起首页。程序化 orderOut 不触发 onWindowClose，所以不会误判为退出。
+- (void)closeWelcomeWindow
+{
+    if (_welcome.window.isVisible) [_welcome.window orderOut:nil];
+}
+
+/// 最后一个工作区/浮层关闭后回首页（正版行为：关掉归档窗口，首页还在）。
+/// 退出流程中跳过——applicationWillTerminate 已置位。
+- (void)checkReopenWelcome
+{
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (self.appTerminating) return;
+        if (self.windowControllers.count == 0 && self.miniControllers.count == 0) {
+            [self showWelcomeWindow];
+        }
+    });
+}
+
+/// 首页「打开压缩包」：与 dockOpenArchive 同路——确保有一个工作区窗口，
+/// 然后把打开面板交给它的 MainViewController（最近列表、凭据都挂在那里）。
+- (void)welcomeOpenArchive
+{
+    Z7WindowController *wc = [self vacantWindowController] ?: [self newWindowAndShow:YES];
+    [wc showWindow:nil];
+    [wc.window makeKeyAndOrderFront:nil];
+    [self closeWelcomeWindow];
+    [wc.vc doOpen:nil];
+}
+
+/// 首页「创建压缩包」。
+- (void)welcomeCreate
+{
+    Z7WindowController *wc = [self vacantWindowController] ?: [self newWindowAndShow:YES];
+    [wc showWindow:nil];
+    [wc.window makeKeyAndOrderFront:nil];
+    [self closeWelcomeWindow];
+    [wc.vc doCompressPick:nil];
+}
+
+/// 首页拖入文件的分流：单个非目录文件 = 打开归档；其余 = 走新建流程。
+/// 与 MainViewController.dropView:didReceiveURLs: 同一条规则——入口多一个，
+/// 语义不多出一种。
+- (void)welcomeDropURLs:(NSArray<NSURL *> *)urls
+{
+    if (urls.count == 1) {
+        NSNumber *isDir = nil;
+        [urls[0] getResourceValue:&isDir forKey:NSURLIsDirectoryKey error:NULL];
+        if (!isDir.boolValue) {
+            [self openArchive:urls[0].path];
+            return;
+        }
+    }
+    Z7WindowController *wc = [self vacantWindowController] ?: [self newWindowAndShow:YES];
+    [wc showWindow:nil];
+    [wc.window makeKeyAndOrderFront:nil];
+    [self closeWelcomeWindow];
+    [wc.vc receiveExternalURLs:urls];
+}
+
+/// 齿轮菜单。正版这里是一个设置窗口；本应用还没有独立设置页，先用
+/// 「新建 / 打开 / 压缩选项 / 最近 / 关于」顶上（对齐说明里如实标注）。
+- (NSMenu *)welcomeGearMenu
+{
+    NSMenu *m = [[NSMenu alloc] initWithTitle:@"7-Zip"];
+    NSMenuItem *n = [m addItemWithTitle:L(@"新建归档…") action:@selector(dockNewArchive:) keyEquivalent:@"n"];
+    n.target = self;
+    NSMenuItem *o = [m addItemWithTitle:L(@"打开归档…") action:@selector(dockOpenArchive:) keyEquivalent:@"o"];
+    o.target = self;
+    [m addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *opts = [m addItemWithTitle:L(@"压缩选项…") action:@selector(welcomeShowOptions:) keyEquivalent:@","];
+    opts.target = self;
+    [m addItem:[NSMenuItem separatorItem]];
+    NSArray<NSString *> *recent = Z7RecentPaths();
+    NSUInteger shown = MIN(recent.count, (NSUInteger)5);
+    for (NSUInteger i = 0; i < shown; i++) {
+        NSMenuItem *it = [m addItemWithTitle:recent[i].lastPathComponent
+                                      action:@selector(dockOpenPath:)
+                               keyEquivalent:@""];
+        it.target = self;
+        it.representedObject = recent[i];
+    }
+    if (shown) [m addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *about = [m addItemWithTitle:L(@"关于 7-Zip") action:@selector(showAbout:) keyEquivalent:@""];
+    about.target = self;
+    return m;
+}
+
+- (void)welcomeShowOptions:(id)s
+{
+    Z7WindowController *wc = [self vacantWindowController] ?: [self newWindowAndShow:YES];
+    [wc showWindow:nil];
+    [wc.window makeKeyAndOrderFront:nil];
+    [self closeWelcomeWindow];
+    [wc.vc showOptions:nil];
 }
 
 /// 可以当投放目标的窗口：还没打开任何归档，也没有任务在跑。
@@ -6132,6 +6278,7 @@ static NSString *UniqueArchivePath(NSString *dir, NSString *base, NSString *ext)
     if (fromFinder && !existing) [self placeWindowNearPointer:wc.window];
     [wc showWindow:nil];
     [wc.window makeKeyAndOrderFront:nil];
+    [self closeWelcomeWindow];
     [wc.vc openArchive:path];
 }
 
@@ -6141,7 +6288,11 @@ static NSString *UniqueArchivePath(NSString *dir, NSString *base, NSString *ext)
 {
     Z7MiniController *mini = [[Z7MiniController alloc] initWithArchivePath:path];
     __weak AppDelegate *weakSelf = self;
-    mini.onClose = ^(Z7MiniController *m) { [weakSelf.miniControllers removeObject:m]; };
+    mini.onClose = ^(Z7MiniController *m) {
+        [weakSelf.miniControllers removeObject:m];
+        // Mini 是「看一眼就走」的窗口；它是最后一个时，关掉它回首页而不是退出。
+        [weakSelf checkReopenWelcome];
+    };
     mini.onExpand = ^(NSString *arc, NSString *dir) {
         [weakSelf openWorkspaceForArchive:arc directory:dir];
     };
@@ -6158,6 +6309,7 @@ static NSString *UniqueArchivePath(NSString *dir, NSString *base, NSString *ext)
     Z7WindowController *wc = existing ?: [self newWindowAndShow:YES];
     [wc showWindow:nil];
     [wc.window makeKeyAndOrderFront:nil];
+    [self closeWelcomeWindow];
     [wc.vc openArchive:path thenRun:^(BOOL ok) {
         // 目录要等归档建好树之后才能定位；openArchive 的回调正好是那个时机。
         if (ok && directory.length) [wc.vc browseToPath:directory];
@@ -6200,10 +6352,10 @@ static NSString *UniqueArchivePath(NSString *dir, NSString *base, NSString *ext)
     }
 }
 
-/// 点按程序坞图标而当前没有可见窗口时，给一个空窗口，而不是让应用「在运行但看不见」。
+/// 点按程序坞图标而当前没有可见窗口时，给首页（而不是空工作区或一片空白）。
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)app hasVisibleWindows:(BOOL)flag
 {
-    if (!flag) [self newWindowAndShow:YES];
+    if (!flag) [self showWelcomeWindow];
     return YES;
 }
 
@@ -6265,6 +6417,7 @@ static NSString *UniqueArchivePath(NSString *dir, NSString *base, NSString *ext)
     Z7WindowController *wc = [self vacantWindowController] ?: [self newWindowAndShow:YES];
     [wc showWindow:nil];
     [wc.window makeKeyAndOrderFront:nil];
+    [self closeWelcomeWindow];
     action(wc.vc);
 }
 
@@ -6362,8 +6515,9 @@ static NSString *UniqueArchivePath(NSString *dir, NSString *base, NSString *ext)
 
 - (void)statusShowWindow:(id)s
 {
-    Z7WindowController *wc = [self vacantWindowController] ?: [self newWindowAndShow:YES];
     [NSApp activateIgnoringOtherApps:YES];
+    Z7WindowController *wc = [self vacantWindowController];
+    if (!wc) { [self showWelcomeWindow]; return; }
     [wc showWindow:nil];
     [wc.window makeKeyAndOrderFront:nil];
 }
@@ -6547,6 +6701,7 @@ static NSString *UniqueArchivePath(NSString *dir, NSString *base, NSString *ext)
     Z7WindowController *wc = [self vacantWindowController] ?: [self newWindowAndShow:NO];
     [wc showWindow:nil];
     [wc.window makeKeyAndOrderFront:nil];
+    [self closeWelcomeWindow];
     [wc.vc openArchive:[urls[0] path] thenRun:^(BOOL ok) {
         if (ok) [wc.vc doExtract:nil];
     }];
